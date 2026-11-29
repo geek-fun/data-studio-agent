@@ -80,13 +80,39 @@ jobs:
         working-directory: packages/data-studio-mcp
         run: npm publish --access public --provenance
 
+      - name: Wait for npm package availability
+        env:
+          VERSION: ${{ needs.check-version.outputs.version }}
+        run: |
+          URL="https://registry.npmjs.org/@geek-fun/data-studio-mcp/${VERSION}"
+          for i in $(seq 1 24); do
+            STATUS=$(curl -s -o /dev/null -w "%{http_code}" "$URL")
+            if [ "$STATUS" = "200" ]; then
+              echo "npm registry returned 200 for @geek-fun/data-studio-mcp@${VERSION}"
+              exit 0
+            fi
+            echo "Attempt ${i}/24: got HTTP ${STATUS} from ${URL}, waiting 5s..."
+            sleep 5
+          done
+          echo "Timed out waiting for @geek-fun/data-studio-mcp@${VERSION} on npm" >&2
+          exit 1
+
       - name: Publish to MCP Registry
         working-directory: packages/data-studio-mcp
         run: |
           curl -L "https://github.com/modelcontextprotocol/registry/releases/latest/download/mcp-publisher_$(uname -s | tr '[:upper:]' '[:lower:]')_$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/').tar.gz" | tar xz mcp-publisher
           sudo mv mcp-publisher /usr/local/bin/
           mcp-publisher login github-oidc
-          mcp-publisher publish
+          for i in 1 2 3; do
+            if mcp-publisher publish; then
+              exit 0
+            fi
+            if [ "$i" -lt 3 ]; then
+              echo "mcp-publisher publish attempt ${i}/3 failed, retrying in 10s..."
+              sleep 10
+            fi
+          done
+          exit 1
 
       - name: Create tag and GitHub release
         uses: actions/github-script@v7
