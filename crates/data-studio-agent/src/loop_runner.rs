@@ -1071,91 +1071,47 @@ async fn run_agent_loop_inner<S: SessionStore, E: EventEmitter>(
             }
 
             // Resolve connection config from the pre-resolved connections map
-            let conn_id = arguments_value.get("connection_id").and_then(|v| v.as_str());
-            let resolved_config = match conn_id {
-                Some(conn_id) => match connections.get(conn_id) {
-                    Some(cfg) => cfg.clone(),
-                    None => {
-                        store.update_tool_call_status(&tool_call_id, "failed").await?;
-                        let err_content = format!(
-                            "Unknown connection_id '{}' for tool '{}'.",
-                            conn_id, tool_name
-                        );
-                        let err_msg = json!({
+            let source_kind =
+                crate::capabilities::registry::registry().get(&tool_name).map(|c| &c.source_kind);
+            let conn_id =
+                (!matches!(source_kind, Some(crate::capabilities::types::SourceKind::AppLocal)))
+                    .then(|| arguments_value.get("connection_id").and_then(|v| v.as_str()))
+                    .flatten();
+            let resolved_config = match resolve_tool_connection_config(
+                &tool_name,
+                source_kind,
+                &arguments_value,
+                &connections,
+                &fallback_connection_config,
+            ) {
+                Ok(cfg) => cfg,
+                Err(err_content) => {
+                    store.update_tool_call_status(&tool_call_id, "failed").await?;
+                    let err_msg = json!({
+                        "tool_call_id": tool_call_id,
+                        "name": tool_name,
+                        "content": err_content,
+                    });
+                    inline_append(
+                        store,
+                        emitter,
+                        settings,
+                        &new_id(),
+                        session_id,
+                        "tool",
+                        &err_msg.to_string(),
+                    )
+                    .await?;
+                    emitter.emit(
+                        "agent-loop-tool-result",
+                        json!({
+                            "session_id": session_id,
                             "tool_call_id": tool_call_id,
-                            "name": tool_name,
-                            "content": err_content,
-                        });
-                        inline_append(
-                            store,
-                            emitter,
-                            settings,
-                            &new_id(),
-                            session_id,
-                            "tool",
-                            &err_msg.to_string(),
-                        )
-                        .await?;
-                        emitter.emit(
-                            "agent-loop-tool-result",
-                            json!({
-                                "session_id": session_id,
-                                "tool_call_id": tool_call_id,
-                                "error": true,
-                                "envelope": { "summary": err_content },
-                            }),
-                        );
-                        continue;
-                    },
-                },
-                None => {
-                    let connectionless = crate::capabilities::registry::registry()
-                        .get(&tool_name)
-                        .is_some_and(|cap| {
-                            matches!(
-                                cap.source_kind,
-                                crate::capabilities::types::SourceKind::AppLocal
-                                    | crate::capabilities::types::SourceKind::File
-                            )
-                        });
-                    if connectionless {
-                        Value::Null
-                    } else {
-                        if !connections.is_empty() {
-                            store.update_tool_call_status(&tool_call_id, "failed").await?;
-                            let err_content = format!(
-                            "Tool '{}' requires a connection_id argument. Available connections: {}.",
-                            tool_name,
-                            connections.keys().cloned().collect::<Vec<_>>().join(", ")
-                        );
-                            let err_msg = json!({
-                                "tool_call_id": tool_call_id,
-                                "name": tool_name,
-                                "content": err_content,
-                            });
-                            inline_append(
-                                store,
-                                emitter,
-                                settings,
-                                &new_id(),
-                                session_id,
-                                "tool",
-                                &err_msg.to_string(),
-                            )
-                            .await?;
-                            emitter.emit(
-                                "agent-loop-tool-result",
-                                json!({
-                                    "session_id": session_id,
-                                    "tool_call_id": tool_call_id,
-                                    "error": true,
-                                    "envelope": { "summary": err_content },
-                                }),
-                            );
-                            continue;
-                        }
-                        fallback_connection_config.clone()
-                    }
+                            "error": true,
+                            "envelope": { "summary": err_content },
+                        }),
+                    );
+                    continue;
                 },
             };
 
@@ -1341,6 +1297,37 @@ fn strip_pre_compaction(
     match last_boundary {
         Some(idx) => history.split_off(idx),
         None => history,
+    }
+}
+
+fn resolve_tool_connection_config(
+    tool_name: &str,
+    source_kind: Option<&crate::capabilities::types::SourceKind>,
+    arguments: &Value,
+    connections: &HashMap<String, Value>,
+    fallback: &Value,
+) -> Result<Value, String> {
+    if matches!(source_kind, Some(crate::capabilities::types::SourceKind::AppLocal)) {
+        return Ok(Value::Null);
+    }
+    let conn_id = arguments.get("connection_id").and_then(|v| v.as_str());
+    match conn_id {
+        Some(conn_id) => connections.get(conn_id).cloned().ok_or_else(|| {
+            format!("Unknown connection_id '{}' for tool '{}'.", conn_id, tool_name)
+        }),
+        None => {
+            if matches!(source_kind, Some(crate::capabilities::types::SourceKind::File)) {
+                Ok(Value::Null)
+            } else if !connections.is_empty() {
+                Err(format!(
+                    "Tool '{}' requires a connection_id argument. Available connections: {}.",
+                    tool_name,
+                    connections.keys().cloned().collect::<Vec<_>>().join(", ")
+                ))
+            } else {
+                Ok(fallback.clone())
+            }
+        },
     }
 }
 
@@ -2660,5 +2647,31 @@ mod execution_authorization_tests {
             .query_row("SELECT status FROM agent_tool_calls WHERE id='call'", [], |row| row.get(0))
             .unwrap();
         assert_eq!(status, "failed");
+    }
+
+    #[test]
+    fn app_local_tools_ignore_connection_id_arguments_and_fallback() {
+        let connections = HashMap::from([("prod".to_string(), json!({"connectionId": "1"}))]);
+        let fallback = json!({"connectionId": "fallback"});
+
+        let resolved = resolve_tool_connection_config(
+            "dockit__list_connections",
+            Some(&crate::capabilities::types::SourceKind::AppLocal),
+            &json!({"connection_id": "nonexistent"}),
+            &connections,
+            &fallback,
+        )
+        .expect("AppLocal tools should bypass connection_id resolution");
+        assert_eq!(resolved, Value::Null);
+
+        let err = resolve_tool_connection_config(
+            "es__cat_indices",
+            Some(&crate::capabilities::types::SourceKind::SearchEngine),
+            &json!({"connection_id": "nonexistent"}),
+            &connections,
+            &fallback,
+        )
+        .expect_err("Database tools should still reject unknown connection_id");
+        assert!(err.contains("Unknown connection_id"));
     }
 }
