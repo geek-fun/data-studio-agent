@@ -11,6 +11,12 @@ pub fn registry() -> &'static CapabilityRegistry {
     REGISTRY.get().expect("CapabilityRegistry not initialized — call init_registry() on startup")
 }
 
+/// Non-panicking lookup for the global capability registry.
+/// Returns `None` when a host supplies a custom `ToolExecutor` without initializing it.
+pub fn try_registry() -> Option<&'static CapabilityRegistry> {
+    REGISTRY.get()
+}
+
 /// The capability registry — a name-indexed collection of all
 /// capabilities in the application.
 pub struct CapabilityRegistry {
