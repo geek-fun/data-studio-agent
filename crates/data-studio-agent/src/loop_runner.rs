@@ -1071,8 +1071,9 @@ async fn run_agent_loop_inner<S: SessionStore, E: EventEmitter>(
             }
 
             // Resolve connection config from the pre-resolved connections map
-            let source_kind =
-                crate::capabilities::registry::registry().get(&tool_name).map(|c| &c.source_kind);
+            let source_kind = crate::capabilities::registry::try_registry()
+                .and_then(|reg| reg.get(&tool_name))
+                .map(|c| &c.source_kind);
             let conn_id =
                 (!matches!(source_kind, Some(crate::capabilities::types::SourceKind::AppLocal)))
                     .then(|| arguments_value.get("connection_id").and_then(|v| v.as_str()))
@@ -1423,7 +1424,9 @@ async fn prepare_and_confirm<S: SessionStore, E: EventEmitter>(
             "arguments": arguments_value,
             "confirmation_required": preparation.confirmation_required,
             "risk_level": preparation.risk_level.or_else(|| {
-                crate::capabilities::registry::registry().get(tool_name).map(|cap| cap.risk_level)
+                crate::capabilities::registry::try_registry()
+                    .and_then(|reg| reg.get(tool_name))
+                    .map(|cap| cap.risk_level)
             }),
         }),
     );
@@ -2673,5 +2676,20 @@ mod execution_authorization_tests {
         )
         .expect_err("Database tools should still reject unknown connection_id");
         assert!(err.contains("Unknown connection_id"));
+
+        // Hosts without a global capability registry get `source_kind = None` via
+        // `try_registry()` and must still resolve explicit connection_ids cleanly.
+        let without_registry = crate::capabilities::registry::try_registry()
+            .and_then(|reg| reg.get("custom_host_tool"))
+            .map(|c| &c.source_kind);
+        let resolved_custom = resolve_tool_connection_config(
+            "custom_host_tool",
+            without_registry,
+            &json!({"connection_id": "prod"}),
+            &connections,
+            &fallback,
+        )
+        .expect("explicit connection_id should resolve even when global registry is absent");
+        assert_eq!(resolved_custom, json!({"connectionId": "1"}));
     }
 }
