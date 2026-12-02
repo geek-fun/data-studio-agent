@@ -36,6 +36,11 @@ export type BackendClient = {
 };
 
 export const createBackendClient = (info: BackendInfo): BackendClient => {
+  const headers = () => ({
+    'Content-Type': 'application/json',
+    ...identityHeaders(),
+    ...(info.accessToken ? { Authorization: `Bearer ${info.accessToken}` } : {}),
+  });
   return {
     get name() {
       return info.name;
@@ -48,7 +53,8 @@ export const createBackendClient = (info: BackendInfo): BackendClient => {
     async listTools(): Promise<BridgeCatalog> {
       const res = await fetch(`${info.baseUrl}/tools`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...identityHeaders() },
+        headers: headers(),
+        ...(info.accessToken ? { redirect: 'error' as const } : {}),
         signal: AbortSignal.timeout(5_000),
       });
 
@@ -75,9 +81,10 @@ export const createBackendClient = (info: BackendInfo): BackendClient => {
 
       const res = await fetch(`${info.baseUrl}/invoke`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...identityHeaders() },
+        headers: headers(),
+        ...(info.accessToken ? { redirect: 'error' as const } : {}),
         body: JSON.stringify(body),
-        signal: AbortSignal.timeout(30_000),
+        signal: AbortSignal.timeout(info.name === 'anyterm' ? 45_000 : 30_000),
       });
 
       return (await res.json()) as InvokeResult;
@@ -88,6 +95,16 @@ export const createBackendClient = (info: BackendInfo): BackendClient => {
 /** Any HTTP response (even 404) proves the port is listening — guards against stale port files. */
 export const probeBackend = async (info: BackendInfo): Promise<boolean> => {
   try {
+    if (info.name === 'anyterm') {
+      if (!info.accessToken) return false;
+      const response = await fetch(`${info.baseUrl}/health`, {
+        signal: AbortSignal.timeout(1_500),
+        redirect: 'error',
+      });
+      if (!response.ok) return false;
+      const body = (await response.json()) as { app?: string };
+      return body.app === 'anyterm';
+    }
     await fetch(info.baseUrl, {
       headers: identityHeaders(),
       signal: AbortSignal.timeout(1_500),

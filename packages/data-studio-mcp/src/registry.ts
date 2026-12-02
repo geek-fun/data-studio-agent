@@ -143,6 +143,10 @@ export class BackendRegistry {
   ): BackendStatus[] {
     return KNOWN_BACKENDS.map(cfg => {
       const candidate = candidates.find(c => c.name === cfg.name);
+      const startHint =
+        cfg.name === 'anyterm'
+          ? 'Enable local MCP clients in AnyTerm under Agents → Client access.'
+          : TRAY_STATUS_HINT;
       const connected = reachable.has(cfg.name);
 
       if (!candidate) {
@@ -155,7 +159,7 @@ export class BackendRegistry {
           hint: [
             `${displayName(cfg.name)} is not running or its port file is missing.`,
             `${launchHint(cfg.name)} and enable MCP Bridge auto-start, or set ${cfg.envVar}.`,
-            TRAY_STATUS_HINT,
+            startHint,
           ].join(' '),
         };
       }

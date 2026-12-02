@@ -112,6 +112,10 @@ Or add the same `mcpServers` entry as Cursor/Windsurf above to the project-level
 
 ## Usage
 
+### AnyTerm
+
+Enable **Agents → Client access** in AnyTerm and grant the capabilities you want to expose for each saved host. Data Studio discovers AnyTerm while its loopback bridge is running. Use the AnyTerm tool catalog to list approved hosts and pass their IDs to terminal tools. AnyTerm prompts the operator to approve requests to open terminals or run commands. Terminal output requires access to the specific tab.
+
 Once connected, just ask in plain language. The agent calls the database tools for you:
 
 - "List all tables in my PostgreSQL database"

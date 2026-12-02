@@ -61,7 +61,7 @@ describe('BackendRegistry', () => {
     const snap = registry.snapshot();
 
     expect(snap.tools).toEqual([]);
-    expect(snap.statuses).toHaveLength(2);
+    expect(snap.statuses).toHaveLength(3);
     for (const s of snap.statuses) {
       expect(s.status).toBe('unavailable');
       expect(s.hint.length).toBeGreaterThan(0);
