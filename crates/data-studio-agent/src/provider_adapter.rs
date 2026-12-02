@@ -136,6 +136,9 @@ pub fn build_headers(settings: &Value) -> Result<HeaderMap, String> {
 
     let config = endpoint_for(api_compatibility);
     let mut headers = HeaderMap::new();
+    if api_compatibility == "anthropic" {
+        headers.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
+    }
 
     if !api_key.is_empty() && !config.auth_header_name.is_empty() {
         let header_value = if config.auth_header_prefix.is_empty() {
@@ -143,8 +146,9 @@ pub fn build_headers(settings: &Value) -> Result<HeaderMap, String> {
         } else {
             format!("{}{}", config.auth_header_prefix, api_key)
         };
-        let value = HeaderValue::from_str(&header_value)
+        let mut value = HeaderValue::from_str(&header_value)
             .map_err(|e| format!("Invalid header value: {}", e))?;
+        value.set_sensitive(true);
         let header_name = reqwest::header::HeaderName::try_from(config.auth_header_name)
             .map_err(|e| format!("Invalid header name '{}': {}", config.auth_header_name, e))?;
         headers.insert(header_name, value);

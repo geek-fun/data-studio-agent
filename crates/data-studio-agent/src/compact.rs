@@ -8,8 +8,8 @@ use rand::Rng;
 use serde_json::{json, Value};
 
 use crate::{
-    chat_formatter::{ChatFormatter, LlmMessage, OpenAIChatFormatter},
-    common::http_client::create_http_client,
+    chat_formatter::{AnthropicChatFormatter, ChatFormatter, LlmMessage, OpenAIChatFormatter},
+    common::http_client::create_provider_http_client,
     model_registry::{apply_overrides, resolve_spec, usable_window, ModelSpec, TokenizerFamily},
     provider_adapter::{build_headers, get_base_url},
     token_counter::{count_chat_messages, count_tools_tokens, estimate_stored_message},
@@ -114,7 +114,17 @@ pub async fn post_chat_completions_compact(
     headers: reqwest::header::HeaderMap,
     body: Value,
 ) -> Result<reqwest::Response, String> {
-    let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
+    post_compact(http_client, base_url, "/chat/completions", headers, body).await
+}
+
+async fn post_compact(
+    http_client: &reqwest::Client,
+    base_url: &str,
+    chat_path: &str,
+    headers: reqwest::header::HeaderMap,
+    body: Value,
+) -> Result<reqwest::Response, String> {
+    let url = format!("{}{}", base_url.trim_end_matches('/'), chat_path);
     let mut last_err = String::from("LLM request failed");
     for (attempt, &delay) in RETRY_DELAYS_MS.iter().enumerate() {
         let resp = http_client.post(&url).headers(headers.clone()).json(&body).send().await;
@@ -334,7 +344,10 @@ pub async fn summarize_with_llm(
         .map(|m| json!({"role": m.role, "content": m.content}))
         .collect();
 
-    let formatter = OpenAIChatFormatter::new();
+    let anthropic = settings.get("apiCompatibility").and_then(Value::as_str) == Some("anthropic");
+    let openai_formatter = OpenAIChatFormatter::new();
+    let formatter: &dyn ChatFormatter =
+        if anthropic { &AnthropicChatFormatter } else { &openai_formatter };
     let model = settings.get("model").and_then(|v| v.as_str()).unwrap_or("gpt-4o-mini");
     let user_msg_text = serde_json::to_string(&chat_msgs).unwrap_or_default();
     let llm_messages = vec![LlmMessage {
@@ -349,21 +362,22 @@ pub async fn summarize_with_llm(
 
     let base_url = get_base_url(settings);
     let headers = build_headers(settings)?;
-    let http_proxy = settings.get("httpProxy").and_then(|v| v.as_str()).map(|s| s.to_string());
-    let proxy_mode = settings.get("proxyMode").and_then(|v| v.as_str()).unwrap_or("system");
-    let http_client = create_http_client(proxy_mode, http_proxy, None, None);
-
-    let resp = post_chat_completions_compact(&http_client, &base_url, headers, body).await?;
+    let http_client = create_provider_http_client(settings);
+    let resp = post_compact(&http_client, &base_url, formatter.chat_path(), headers, body).await?;
     let payload: Value = resp.json().await.map_err(|e| e.to_string())?;
-    let summary = payload
-        .get("choices")
-        .and_then(|c| c.get(0))
-        .and_then(|c| c.get("message"))
-        .and_then(|m| m.get("content"))
-        .and_then(|c| c.as_str())
-        .unwrap_or("")
-        .trim()
-        .to_string();
+    let summary = if anthropic {
+        payload["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|block| block["type"] == "text")
+            .filter_map(|block| block["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    } else {
+        payload["choices"][0]["message"]["content"].as_str().unwrap_or_default().to_owned()
+    };
+    let summary = summary.trim().to_owned();
     if summary.is_empty() {
         return Err("LLM returned empty summary".to_string());
     }
@@ -632,5 +646,48 @@ mod tests {
         let capacity = usable_window(&spec); // ~1,015,576
         let expected_ratio = ((capacity as f64) * 0.85) as usize;
         assert_eq!(trigger, expected_ratio, "huge window: ratio (0.85) should win");
+    }
+}
+
+#[cfg(test)]
+mod provider_tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+
+    #[tokio::test]
+    async fn anthropic_compaction_uses_native_messages_and_keeps_text_blocks() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut lines = BufReader::new(&stream).lines();
+            assert!(lines.next().unwrap().unwrap().starts_with("POST /v1/messages "));
+            let headers: Vec<String> =
+                lines.map(Result::unwrap).take_while(|line| !line.is_empty()).collect();
+            assert!(headers.iter().any(|line| line == "anthropic-version: 2023-06-01"));
+            assert!(headers.iter().any(|line| line == "x-api-key: synthetic"));
+            let body = r#"{"content":[{"type":"text","text":"First"},{"type":"thinking","thinking":"skip"},{"type":"text","text":"Second"}]}"#;
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
+        });
+        let settings = json!({
+            "apiCompatibility": "anthropic",
+            "apiKey": "synthetic",
+            "model": "fixture",
+            "baseUrl": format!("http://{address}"),
+            "proxyMode": "none",
+            "followProviderRedirects": false
+        });
+        let messages = [StoredMessage {
+            id: "first".into(),
+            role: "user".into(),
+            content: "old context".into(),
+        }];
+        let summary =
+            tokio::time::timeout(Duration::from_secs(2), summarize_with_llm(&messages, &settings))
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(summary, "First\nSecond");
+        server.join().unwrap();
     }
 }

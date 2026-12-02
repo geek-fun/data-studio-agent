@@ -24,7 +24,7 @@ use crate::{
     chat_formatter::{
         AnthropicChatFormatter, ChatFormatter, LlmMessage, LlmToolCall, OpenAIChatFormatter,
     },
-    common::http_client::create_http_client,
+    common::http_client::create_provider_http_client,
     common::sse::drain_event_blocks,
     compact::{
         count_projected_tokens, evaluate, filter_to_post_boundary, resolve_model_spec_for_session,
@@ -658,9 +658,7 @@ async fn run_agent_loop_inner<S: SessionStore, E: EventEmitter>(
 
     let base_url = get_base_url(settings);
     let headers = build_headers(settings)?;
-    let http_proxy = settings_get_str(settings, "httpProxy").map(|s| s.to_string());
-    let proxy_mode = settings_get_str(settings, "proxyMode").unwrap_or("system");
-    let http_client = create_http_client(proxy_mode, http_proxy, None, None);
+    let http_client = create_provider_http_client(settings);
 
     let allowed_tools: HashSet<String> = settings
         .get("tools")
