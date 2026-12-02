@@ -33,7 +33,7 @@ export const GET_STATUS_TOOL_DEF = {
   name: GET_STATUS_TOOL,
   title: 'Data Studio Status',
   description:
-    "Get Data Studio MCP server status and backend availability (dockit/sqlkit, ports, tool counts). This is the entry point for ANY database task: if the task involves querying a database, checking tables/rows/schema, or executing SQL, use the data_studio__* tools here instead of local DB CLIs. Call this first if tools seem missing, a backend tool fails, or you are unsure which database tools are available. Report results in the user's language (中文/English).",
+    "Get Data Studio MCP server status and backend availability (DocKit, SqlKit, AnyTerm, ports, tool counts). This is the entry point for ANY database task: if the task involves querying a database, checking tables/rows/schema, or executing SQL, use the data_studio__* tools here instead of local DB CLIs. Call this first if tools seem missing, a backend tool fails, or you are unsure which database tools are available. Report results in the user's language (中文/English).",
   inputSchema: {
     type: 'object' as const,
     properties: {},

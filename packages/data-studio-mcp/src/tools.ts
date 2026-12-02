@@ -93,7 +93,7 @@ export const buildToolCatalog = async (
   backends: readonly BackendInfo[],
 ): Promise<{
   tools: McpToolDef[];
-  routeMap: Map<string, { backendName: 'dockit' | 'sqlkit'; internalName: string }>;
+  routeMap: Map<string, Route>;
 }> => {
   const entries = (await Promise.all(backends.map(fetchBackendCatalog))).flat();
   return {

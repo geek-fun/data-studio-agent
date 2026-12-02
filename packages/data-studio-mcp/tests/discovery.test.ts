@@ -12,6 +12,8 @@ beforeEach(() => {
   // Clean any leftover env vars
   delete process.env.DOCKIT_MCP_PORT;
   delete process.env.SQLKIT_MCP_PORT;
+  delete process.env.ANYTERM_MCP_PORT;
+  delete process.env.ANYTERM_MCP_DATA_DIR;
   process.env.DATA_STUDIO_DATA_DIR = testHomeDir;
 });
 
@@ -61,6 +63,22 @@ describe('discoverBackends', () => {
       port: 9121,
       baseUrl: 'http://127.0.0.1:9121',
     });
+  });
+
+  it('loads the AnyTerm loopback bridge identity from its discovery directory', async () => {
+    const dir = appDataDir('club.geekfun.anyterm');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'mcp-port'), '9122');
+    fs.writeFileSync(path.join(dir, 'mcp-token'), 'a'.repeat(64));
+    const { discoverBackends } = await getDiscovery();
+    expect(discoverBackends()).toEqual([
+      {
+        name: 'anyterm',
+        baseUrl: 'http://127.0.0.1:9122',
+        port: 9122,
+        accessToken: 'a'.repeat(64),
+      },
+    ]);
   });
 
   it('discovers both backends when both env vars set', async () => {
@@ -132,7 +150,7 @@ describe('discoverBackends', () => {
 
 describe('KNOWN_BACKENDS', () => {
   it('lists dockit and sqlkit with env vars and default ports', () => {
-    expect(KNOWN_BACKENDS.map(b => b.name)).toEqual(['dockit', 'sqlkit']);
+    expect(KNOWN_BACKENDS.map(b => b.name)).toEqual(['dockit', 'sqlkit', 'anyterm']);
     expect(KNOWN_BACKENDS[0]).toMatchObject({
       name: 'dockit',
       envVar: 'DOCKIT_MCP_PORT',
