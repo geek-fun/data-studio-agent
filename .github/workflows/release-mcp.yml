@@ -12,9 +12,34 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  release:
-    name: Release MCP package
+  check-version:
+    name: Check version
     if: github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      should_release: ${{ steps.version.outputs.should_release }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Read and compare package version
+        id: version
+        env:
+          BEFORE_SHA: ${{ github.event.before }}
+        run: node .github/scripts/mcp-release.mjs check-version
+
+  release:
+    name: Release data-studio-mcp-v${{ needs.check-version.outputs.version }}
+    needs: check-version
+    if: needs.check-version.outputs.should_release == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -35,8 +60,6 @@ jobs:
 
       - name: Plan release
         id: plan
-        env:
-          BEFORE_SHA: ${{ github.event.before }}
         run: node .github/scripts/mcp-release.mjs plan
 
       - name: Build and test package
@@ -55,13 +78,11 @@ jobs:
         run: npm publish --access public --provenance
 
       - name: Verify npm package and source
-        if: steps.plan.outputs.version != ''
         env:
           RELEASE_SOURCE: ${{ steps.plan.outputs.source }}
         run: node .github/scripts/mcp-release.mjs wait-npm "$RELEASE_SOURCE"
 
       - name: Check MCP Registry
-        if: steps.plan.outputs.version != ''
         id: registry
         run: |
           registered=$(node .github/scripts/mcp-release.mjs registry-status)
@@ -92,10 +113,9 @@ jobs:
           exit 1
 
       - name: Create tag and GitHub release
-        if: steps.plan.outputs.version != ''
         uses: actions/github-script@v7
         env:
-          VERSION: ${{ steps.plan.outputs.version }}
+          VERSION: ${{ needs.check-version.outputs.version }}
           RELEASE_SOURCE: ${{ steps.plan.outputs.source }}
         with:
           script: |
