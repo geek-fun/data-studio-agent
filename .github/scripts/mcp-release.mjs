@@ -44,13 +44,14 @@ const prepareDescriptor = (commit) => {
   writeFileSync(serverFile, `${JSON.stringify(descriptor, null, 2)}\n`);
 };
 
-const plan = () => {
+const checkVersion = () => {
   const before = process.env.BEFORE_SHA;
-  if (before && !/^0+$/.test(before) && readAt(before, packageFile).version === version) {
-    console.log(`MCP version ${version} is unchanged`);
-    return;
-  }
+  const unchanged = before && !/^0+$/.test(before) && readAt(before, packageFile).version === version;
+  console.log(unchanged ? `MCP version ${version} is unchanged` : `MCP release version ${version}`);
+  appendFileSync(process.env.GITHUB_OUTPUT, `version=${version}\nshould_release=${!unchanged}\n`);
+};
 
+const plan = () => {
   const head = git('rev-parse', 'HEAD');
   const published = npmVersion();
   const source = published?.gitHead ?? head;
@@ -70,7 +71,7 @@ const plan = () => {
   prepareDescriptor(source);
   appendFileSync(
     process.env.GITHUB_OUTPUT,
-    `version=${version}\nsource=${source}\npublish_npm=${!published}\n`,
+    `source=${source}\npublish_npm=${!published}\n`,
   );
 };
 
@@ -115,6 +116,9 @@ const registryStatus = () => {
 
 const [command, source] = process.argv.slice(2);
 switch (command) {
+  case 'check-version':
+    checkVersion();
+    break;
   case 'plan':
     plan();
     break;
