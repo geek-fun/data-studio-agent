@@ -1,6 +1,6 @@
 import type { ToolAnnotations } from '@modelcontextprotocol/sdk/types.js';
 import { displayName, type BackendInfo, type BackendName } from './discovery.js';
-import { createBackendClient, type BridgeToolDef } from './backends.js';
+import { BridgeHttpError, createBackendClient, type BridgeToolDef } from './backends.js';
 
 export type McpToolDef = {
   name: string;
@@ -58,35 +58,56 @@ export const humanizeToolName = (name: string): string => {
   return capitalized.length <= 48 ? capitalized : capitalized.slice(0, 45) + '...';
 };
 
-const fetchBackendCatalog = async (backend: BackendInfo): Promise<readonly CatalogEntry[]> => {
+export type CatalogFailure = {
+  status?: number;
+  message: string;
+};
+
+type FetchCatalogResult = {
+  backendName: BackendName;
+  entries: readonly CatalogEntry[];
+  error?: CatalogFailure;
+};
+
+const fetchBackendCatalog = async (backend: BackendInfo): Promise<FetchCatalogResult> => {
   const client = createBackendClient(backend);
   let bridgeTools: BridgeToolDef[];
   try {
     bridgeTools = (await client.listTools()).tools;
   } catch (err) {
     console.error(`Failed to fetch tools from ${backend.name}:`, err);
-    return [];
+    return {
+      backendName: backend.name,
+      entries: [],
+      error: {
+        status: err instanceof BridgeHttpError ? err.status : undefined,
+        message: err instanceof Error ? err.message : String(err),
+      },
+    };
   }
 
   const note = buildBackendRequirementNote(backend);
-  return bridgeTools.map(bt => {
-    const mcpName = `data_studio__${backend.name}__${bt.name}`;
-    return {
-      tool: {
-        name: mcpName,
-        title: humanizeToolName(bt.name),
-        description: bt.description.includes('data_studio__get_status')
-          ? bt.description
-          : `${bt.description}\n\n${note}`,
-        inputSchema: bt.inputSchema,
-        backendName: backend.name,
-        internalName: bt.name,
-        metadata: bt.metadata,
-        annotations: buildToolAnnotations(bt.metadata?.riskLevel),
-      },
-      route: { backendName: backend.name, internalName: bt.name },
-    } satisfies CatalogEntry;
-  });
+  return {
+    backendName: backend.name,
+    entries: bridgeTools.map(bt => {
+      const mcpName = `data_studio__${backend.name}__${bt.name}`;
+      return {
+        tool: {
+          name: mcpName,
+          title: humanizeToolName(bt.name),
+          description: bt.description.includes('data_studio__get_status')
+            ? bt.description
+            : `${bt.description}\n\n${note}`,
+          inputSchema: bt.inputSchema,
+          backendName: backend.name,
+          internalName: bt.name,
+          metadata: bt.metadata,
+          annotations: buildToolAnnotations(bt.metadata?.riskLevel),
+        },
+        route: { backendName: backend.name, internalName: bt.name },
+      } satisfies CatalogEntry;
+    }),
+  };
 };
 
 export const buildToolCatalog = async (
@@ -94,10 +115,19 @@ export const buildToolCatalog = async (
 ): Promise<{
   tools: McpToolDef[];
   routeMap: Map<string, Route>;
+  failedBackends: Map<BackendName, CatalogFailure>;
 }> => {
-  const entries = (await Promise.all(backends.map(fetchBackendCatalog))).flat();
+  const results = await Promise.all(backends.map(fetchBackendCatalog));
+  const entries = results.flatMap(r => r.entries);
+  const failedBackends = new Map<BackendName, CatalogFailure>();
+  for (const result of results) {
+    if (result.error) {
+      failedBackends.set(result.backendName, result.error);
+    }
+  }
   return {
     tools: entries.map(e => e.tool),
     routeMap: new Map(entries.map(e => [e.tool.name, e.route])),
+    failedBackends,
   };
 };

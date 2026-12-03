@@ -440,6 +440,53 @@ describe('buildServer', () => {
     expect(textOf(res)).toContain('MCP Bridge status.\nCheck: data_studio__get_status.');
   });
 
+  it('S5: an AnyTerm bridge failure during a tool call uses AnyTerm remediation instead of tray hint', async () => {
+    const failingClient: BackendClient = {
+      name: 'anyterm',
+      baseUrl: 'http://127.0.0.1:9122',
+      listTools: async () => ({ tools: [], connections: [] }),
+      invokeTool: async () => {
+        throw new Error('connect ECONNREFUSED 127.0.0.1:9122');
+      },
+    };
+    const routeMap = new Map<string, Route>([
+      [
+        'data_studio__anyterm__anyterm__list_connections',
+        { backendName: 'anyterm', internalName: 'anyterm__list_connections' },
+      ],
+    ]);
+    const statuses: BackendStatus[] = [
+      {
+        name: 'anyterm',
+        port: 9122,
+        baseUrl: 'http://127.0.0.1:9122',
+        status: 'connected',
+        toolCount: 1,
+        hint: 'Connected on port 9122.',
+      },
+    ];
+    const snapshot = makeSnapshot({
+      routeMap,
+      statuses,
+      clients: new Map([['anyterm', failingClient]]),
+    });
+    const { client } = await connectPair(buildServer(makeOpts({ snapshot })));
+
+    const res = await client.callTool({
+      name: 'data_studio__anyterm__anyterm__list_connections',
+      arguments: {},
+    });
+    expect(res.isError).toBe(true);
+    expect(res.structuredContent).toMatchObject({
+      error: 'BACKEND_UNAVAILABLE',
+      backend: 'anyterm',
+      port: 9122,
+    });
+    expect(textOf(res)).toContain('AnyTerm');
+    expect(textOf(res)).toContain('Agents → Client access');
+    expect(textOf(res)).not.toContain('tray icon');
+  });
+
   it('S5: an unknown tool returns a structured error pointing at get_status', async () => {
     const { client } = await connectPair(buildServer(makeOpts()));
 

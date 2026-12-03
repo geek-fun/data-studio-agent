@@ -647,15 +647,10 @@ mod tests {
         let expected_ratio = ((capacity as f64) * 0.85) as usize;
         assert_eq!(trigger, expected_ratio, "huge window: ratio (0.85) should win");
     }
-}
-
-#[cfg(test)]
-mod provider_tests {
-    use super::*;
-    use std::io::{BufRead, BufReader, Write};
 
     #[tokio::test]
     async fn anthropic_compaction_uses_native_messages_and_keeps_text_blocks() {
+        use std::io::{BufRead, BufReader, Write};
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let address = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {

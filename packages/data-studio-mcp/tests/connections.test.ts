@@ -91,4 +91,32 @@ describe('listConnections', () => {
     const result = await listConnections(clients);
     expect(result).toEqual([]);
   });
+
+  it('skips backends configured without connection listings such as anyterm', async () => {
+    const dockitPort = await startBackend([{ id: 1, name: 'prod-es', type: 'ELASTICSEARCH' }]);
+    const anytermPort = await startBackend([{ id: 9, name: 'should-ignore', type: 'SSH' }]);
+
+    const clients = new Map([
+      [
+        'dockit',
+        createBackendClient({
+          name: 'dockit',
+          port: dockitPort,
+          baseUrl: `http://127.0.0.1:${dockitPort}`,
+        }),
+      ],
+      [
+        'anyterm',
+        createBackendClient({
+          name: 'anyterm',
+          port: anytermPort,
+          baseUrl: `http://127.0.0.1:${anytermPort}`,
+          accessToken: 'a'.repeat(64),
+        }),
+      ],
+    ]);
+
+    const result = await listConnections(clients);
+    expect(result).toEqual([{ backend: 'dockit', id: 1, name: 'prod-es', type: 'ELASTICSEARCH' }]);
+  });
 });

@@ -17,7 +17,7 @@ import {
   type CallToolResult,
 } from '@modelcontextprotocol/sdk/types.js';
 
-import { launchHint, TRAY_STATUS_HINT, type BackendName } from './discovery.js';
+import { getBackendConfig, launchHint, type BackendName } from './discovery.js';
 import { identityState } from './identity.js';
 import { listConnections } from './connections.js';
 import {
@@ -114,7 +114,7 @@ const structuredError = (
 
 const remediationFor = (backendName: BackendName, status: BackendStatus | undefined): string => {
   if (status && status.status === 'unavailable' && status.hint) return status.hint;
-  return `${launchHint(backendName)}. ${TRAY_STATUS_HINT}`;
+  return `${launchHint(backendName)}. ${getBackendConfig(backendName).statusHint}`;
 };
 
 export const buildServer = ({ getSnapshot, readonly }: BuildServerOptions): Server => {

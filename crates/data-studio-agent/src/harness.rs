@@ -21,7 +21,9 @@ use futures::StreamExt;
 use serde_json::{json, Value};
 
 use crate::{
-    common::http_client::create_http_client, common::sse::drain_event_blocks, provider_adapter,
+    common::http_client::{create_provider_http_client, create_provider_http_client_with_timeout},
+    common::sse::drain_event_blocks,
+    provider_adapter,
 };
 
 // ---------------------------------------------------------------------------
@@ -38,13 +40,21 @@ fn sanitize_error(msg: String, api_key: &str) -> String {
     msg.replace(api_key, "[REDACTED]")
 }
 
-/// Build a minimal settings Value from provider / base-URL / api-key, suitable
-/// for passing to `provider_adapter::get_base_url` and `build_headers`.
-fn make_settings(provider: &str, base_url: Option<String>, api_key: &str) -> Value {
+/// Build a minimal settings Value from provider / base-URL / api-key / proxy,
+/// suitable for passing to `provider_adapter` and `create_provider_http_client*`.
+fn make_settings(
+    provider: &str,
+    base_url: Option<String>,
+    api_key: &str,
+    proxy_mode: Option<&str>,
+    http_proxy: Option<&str>,
+) -> Value {
     json!({
         "apiCompatibility": provider_adapter::map_to_api_compatibility(provider),
         "baseUrl": base_url,
         "apiKey": api_key,
+        "proxyMode": proxy_mode.unwrap_or("system"),
+        "httpProxy": http_proxy,
     })
 }
 
@@ -71,7 +81,8 @@ pub async fn run_agent_step(
     api_key: String,
     base_url: Option<String>,
 ) -> Result<Value, String> {
-    let settings = make_settings(&provider, base_url, &api_key);
+    let settings =
+        make_settings(&provider, base_url, &api_key, proxy_mode.as_deref(), http_proxy.as_deref());
     let normalized_base_url = provider_adapter::get_base_url(&settings);
 
     // -----------------------------------------------------------------------
@@ -79,47 +90,24 @@ pub async fn run_agent_step(
     // -----------------------------------------------------------------------
     let api_compat = provider_adapter::map_to_api_compatibility(&provider);
     if api_compat == "anthropic" {
-        return run_anthropic_stream(
-            &model,
-            &messages,
-            &http_proxy,
-            &proxy_mode,
-            &api_key,
-            &normalized_base_url,
-        )
-        .await;
+        return run_anthropic_stream(&model, &messages, &settings, &normalized_base_url).await;
     }
 
     // -----------------------------------------------------------------------
     // OpenAI-compatible path via async-openai
     // -----------------------------------------------------------------------
-    run_openai_stream(
-        &model,
-        messages,
-        tools,
-        &http_proxy,
-        &proxy_mode,
-        &api_key,
-        &normalized_base_url,
-    )
-    .await
+    run_openai_stream(&model, messages, tools, &settings, &api_key, &normalized_base_url).await
 }
 
 /// Anthropic SSE streaming path (raw HTTP, no SDK dependency).
 async fn run_anthropic_stream(
     model: &str,
     messages: &[Value],
-    http_proxy: &Option<String>,
-    proxy_mode: &Option<String>,
-    api_key: &str,
+    settings: &Value,
     normalized_base_url: &str,
 ) -> Result<Value, String> {
-    let http_client = create_http_client(
-        proxy_mode.as_deref().unwrap_or("system"),
-        http_proxy.clone(),
-        None,
-        None,
-    );
+    let http_client = create_provider_http_client(settings);
+    let headers = provider_adapter::build_headers(settings)?;
 
     let anthropic_url = format!("{}{}", normalized_base_url.trim_end_matches('/'), "/messages");
 
@@ -147,8 +135,7 @@ async fn run_anthropic_stream(
 
     let response = http_client
         .post(&anthropic_url)
-        .header("x-api-key", api_key)
-        .header("anthropic-version", "2023-06-01")
+        .headers(headers)
         .json(&request_body)
         .send()
         .await
@@ -207,18 +194,12 @@ async fn run_openai_stream(
     model: &str,
     messages: Vec<Value>,
     tools: Vec<Value>,
-    http_proxy: &Option<String>,
-    proxy_mode: &Option<String>,
+    settings: &Value,
     api_key: &str,
     normalized_base_url: &str,
 ) -> Result<Value, String> {
     let config = OpenAIConfig::new().with_api_key(api_key).with_api_base(normalized_base_url);
-    let http_client = create_http_client(
-        proxy_mode.as_deref().unwrap_or("system"),
-        http_proxy.clone(),
-        None,
-        None,
-    );
+    let http_client = create_provider_http_client(settings);
     let client = Client::with_config(config).with_http_client(http_client);
 
     let msgs: Vec<ChatCompletionRequestMessage> = serde_json::from_value(Value::Array(messages))
@@ -331,13 +312,10 @@ pub async fn validate_llm_config(
     base_url: Option<String>,
 ) -> Result<bool, String> {
     let _ = model; // consumed for future provider-specific checks
-    let http_client = create_http_client(
-        proxy_mode.as_deref().unwrap_or("system"),
-        http_proxy,
-        None,
-        Some(Duration::from_secs(30)),
-    );
-    let settings = make_settings(&provider, base_url, &api_key);
+    let settings =
+        make_settings(&provider, base_url, &api_key, proxy_mode.as_deref(), http_proxy.as_deref());
+    let http_client =
+        create_provider_http_client_with_timeout(&settings, Some(Duration::from_secs(30)));
     let normalized_base_url = provider_adapter::get_base_url(&settings);
     let api_compatibility = provider_adapter::map_to_api_compatibility(&provider);
 
@@ -386,13 +364,10 @@ pub async fn list_llm_models(
     proxy_mode: Option<String>,
     base_url: Option<String>,
 ) -> Result<Vec<String>, String> {
-    let http_client = create_http_client(
-        proxy_mode.as_deref().unwrap_or("system"),
-        http_proxy,
-        None,
-        Some(Duration::from_secs(60)),
-    );
-    let settings = make_settings(&provider, base_url, &api_key);
+    let settings =
+        make_settings(&provider, base_url, &api_key, proxy_mode.as_deref(), http_proxy.as_deref());
+    let http_client =
+        create_provider_http_client_with_timeout(&settings, Some(Duration::from_secs(60)));
     let normalized_base_url = provider_adapter::get_base_url(&settings);
     let api_compatibility = provider_adapter::map_to_api_compatibility(&provider);
 
@@ -420,4 +395,110 @@ pub async fn list_llm_models(
         response.json().await.map_err(|e| format!("Failed to parse models response: {}", e))?;
 
     Ok(provider_adapter::extract_model_ids(api_compatibility, &payload))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+
+    fn spawn_redirect_server(
+        target_addr: std::net::SocketAddr,
+    ) -> (std::net::SocketAddr, std::thread::JoinHandle<()>) {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            for line in BufReader::new(&stream).lines() {
+                if line.unwrap().is_empty() {
+                    break;
+                }
+            }
+            write!(
+                stream,
+                "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{target_addr}/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+        });
+        (address, handle)
+    }
+
+    #[tokio::test]
+    async fn validate_llm_config_blocks_cross_origin_redirect_with_api_key() {
+        let target = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let (address, server) = spawn_redirect_server(target.local_addr().unwrap());
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            validate_llm_config(
+                "ANTHROPIC".into(),
+                "sk-ant-secret".into(),
+                "claude-sonnet-4-20250514".into(),
+                None,
+                Some("none".into()),
+                Some(format!("http://{address}")),
+            ),
+        )
+        .await
+        .unwrap();
+
+        let err = result.unwrap_err();
+        assert!(err.contains("HTTP 307"), "unexpected error: {err}");
+        target.set_nonblocking(true).unwrap();
+        assert_eq!(target.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn list_llm_models_blocks_cross_origin_redirect_with_api_key() {
+        let target = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let (address, server) = spawn_redirect_server(target.local_addr().unwrap());
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            list_llm_models(
+                "ANTHROPIC".into(),
+                "sk-ant-secret".into(),
+                None,
+                Some("none".into()),
+                Some(format!("http://{address}")),
+            ),
+        )
+        .await
+        .unwrap();
+
+        let err = result.unwrap_err();
+        assert!(err.contains("307"), "unexpected error: {err}");
+        target.set_nonblocking(true).unwrap();
+        assert_eq!(target.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn run_agent_step_anthropic_blocks_cross_origin_redirect() {
+        let target = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let (address, server) = spawn_redirect_server(target.local_addr().unwrap());
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            run_agent_step(
+                "ANTHROPIC".into(),
+                "claude-sonnet-4-20250514".into(),
+                vec![json!({"role": "user", "content": "hi"})],
+                vec![],
+                None,
+                Some("none".into()),
+                "sk-ant-secret".into(),
+                Some(format!("http://{address}")),
+            ),
+        )
+        .await
+        .unwrap();
+
+        let err = result.unwrap_err();
+        assert!(err.contains("307"), "unexpected error: {err}");
+        target.set_nonblocking(true).unwrap();
+        assert_eq!(target.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        server.join().unwrap();
+    }
 }

@@ -1,4 +1,5 @@
 import type { BackendClient } from './backends.js';
+import { KNOWN_BACKENDS } from './discovery.js';
 
 export type MergedConnection = {
   backend: string;
@@ -7,12 +8,17 @@ export type MergedConnection = {
   type: string;
 };
 
+const supportsConnections = (backend: string): boolean => {
+  const cfg = KNOWN_BACKENDS.find(b => b.name === backend);
+  return cfg ? cfg.supportsConnections : true;
+};
+
 export const listConnections = async (
   clients: Map<string, BackendClient>,
 ): Promise<MergedConnection[]> => {
   const results = await Promise.all(
     [...clients.entries()]
-      .filter(([backend]) => backend !== 'anyterm')
+      .filter(([backend]) => supportsConnections(backend))
       .map(async ([backend, client]) => {
         try {
           const { connections } = await client.listTools();
