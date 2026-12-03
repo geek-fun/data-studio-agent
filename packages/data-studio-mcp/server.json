@@ -7,12 +7,12 @@
     "url": "https://github.com/geek-fun/data-studio-agent",
     "source": "github"
   },
-  "version": "0.1.13",
+  "version": "0.1.14",
   "packages": [
     {
       "registryType": "npm",
       "identifier": "@geek-fun/data-studio-mcp",
-      "version": "0.1.13",
+      "version": "0.1.14",
       "transport": {
         "type": "stdio"
       }

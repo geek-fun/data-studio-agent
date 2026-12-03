@@ -298,7 +298,9 @@ npm run lint:check # ESLint
 
 ## Releasing
 
-Bump the version in `package.json` and merge to `master`. The [release workflow](https://github.com/geek-fun/data-studio-agent/blob/master/.github/workflows/release-mcp.yml) publishes the package to npm (OIDC trusted publishing) and creates a tag + GitHub release.
+Bump the package version and lockfile together with `npm version <version> --no-git-tag-version`, then merge to `master`. The [release workflow](https://github.com/geek-fun/data-studio-agent/blob/master/.github/workflows/release-mcp.yml) sets the registry descriptor version from `package.json`, publishes to npm and the MCP Registry, and tags the commit that produced the npm package.
+
+If a release stops after npm publishes, run **Release MCP package** manually from `master` to resume the remaining steps for the current version.
 
 ## License
 
