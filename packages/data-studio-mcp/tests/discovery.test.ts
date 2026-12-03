@@ -7,6 +7,11 @@ import { appDataDir, KNOWN_BACKENDS, launchHint } from '../src/discovery.js';
 // Isolate discovery from the developer's real app data dir — stale port files
 // on machines with the apps installed would otherwise break these tests.
 const testHomeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mcp-home-'));
+const savedEnv = {
+  XDG_DATA_HOME: process.env.XDG_DATA_HOME,
+  APPDATA: process.env.APPDATA,
+  DATA_STUDIO_DATA_DIR: process.env.DATA_STUDIO_DATA_DIR,
+};
 
 beforeEach(() => {
   // Clean any leftover env vars
@@ -14,10 +19,18 @@ beforeEach(() => {
   delete process.env.SQLKIT_MCP_PORT;
   delete process.env.ANYTERM_MCP_PORT;
   delete process.env.ANYTERM_MCP_DATA_DIR;
+  delete process.env.XDG_DATA_HOME;
+  delete process.env.APPDATA;
   process.env.DATA_STUDIO_DATA_DIR = testHomeDir;
 });
 
 afterEach(() => {
+  if (savedEnv.XDG_DATA_HOME === undefined) delete process.env.XDG_DATA_HOME;
+  else process.env.XDG_DATA_HOME = savedEnv.XDG_DATA_HOME;
+  if (savedEnv.APPDATA === undefined) delete process.env.APPDATA;
+  else process.env.APPDATA = savedEnv.APPDATA;
+  if (savedEnv.DATA_STUDIO_DATA_DIR === undefined) delete process.env.DATA_STUDIO_DATA_DIR;
+  else process.env.DATA_STUDIO_DATA_DIR = savedEnv.DATA_STUDIO_DATA_DIR;
   // Clean up test dir contents
   try {
     fs.rmSync(testHomeDir, { recursive: true, force: true });
@@ -77,6 +90,40 @@ describe('discoverBackends', () => {
         baseUrl: 'http://127.0.0.1:9122',
         port: 9122,
         accessToken: 'a'.repeat(64),
+      },
+    ]);
+  });
+
+  it('rejects a malformed AnyTerm mcp-token while preserving the discovered port', async () => {
+    const dir = appDataDir('club.geekfun.anyterm');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'mcp-port'), '9122');
+    fs.writeFileSync(path.join(dir, 'mcp-token'), 'NOT-HEX-OR-SHORT');
+    const { discoverBackends } = await getDiscovery();
+    expect(discoverBackends()).toEqual([
+      {
+        name: 'anyterm',
+        baseUrl: 'http://127.0.0.1:9122',
+        port: 9122,
+        accessToken: undefined,
+      },
+    ]);
+  });
+
+  it('honors ANYTERM_MCP_DATA_DIR override when discovering AnyTerm port and token', async () => {
+    const customDir = path.join(testHomeDir, 'custom-anyterm');
+    fs.mkdirSync(customDir, { recursive: true });
+    fs.writeFileSync(path.join(customDir, 'mcp-port'), '9444');
+    fs.writeFileSync(path.join(customDir, 'mcp-token'), 'b'.repeat(64));
+    process.env.ANYTERM_MCP_DATA_DIR = customDir;
+
+    const { discoverBackends } = await getDiscovery();
+    expect(discoverBackends()).toEqual([
+      {
+        name: 'anyterm',
+        baseUrl: 'http://127.0.0.1:9444',
+        port: 9444,
+        accessToken: 'b'.repeat(64),
       },
     ]);
   });
@@ -148,19 +195,70 @@ describe('discoverBackends', () => {
   });
 });
 
+describe('appDataDir', () => {
+  it('uses absolute XDG_DATA_HOME on linux when DATA_STUDIO_DATA_DIR is unset', () => {
+    delete process.env.DATA_STUDIO_DATA_DIR;
+    process.env.XDG_DATA_HOME = '/custom/xdg';
+    expect(appDataDir('club.geekfun.dockit', 'linux')).toBe(
+      path.join('/custom/xdg', 'club.geekfun.dockit'),
+    );
+  });
+
+  it('ignores relative XDG_DATA_HOME and falls back to ~/.local/share on linux', () => {
+    delete process.env.DATA_STUDIO_DATA_DIR;
+    process.env.XDG_DATA_HOME = 'relative/xdg';
+    expect(appDataDir('club.geekfun.dockit', 'linux')).toBe(
+      path.join(os.homedir(), '.local', 'share', 'club.geekfun.dockit'),
+    );
+  });
+
+  it('uses APPDATA on win32 when DATA_STUDIO_DATA_DIR is unset', () => {
+    delete process.env.DATA_STUDIO_DATA_DIR;
+    process.env.APPDATA = '/custom/appdata';
+    expect(appDataDir('club.geekfun.sqlkit', 'win32')).toBe(
+      path.join('/custom/appdata', 'club.geekfun.sqlkit'),
+    );
+  });
+
+  it('prefers DATA_STUDIO_DATA_DIR over XDG_DATA_HOME and APPDATA', () => {
+    process.env.DATA_STUDIO_DATA_DIR = testHomeDir;
+    process.env.XDG_DATA_HOME = '/ignored/xdg';
+    process.env.APPDATA = '/ignored/appdata';
+    expect(appDataDir('club.geekfun.anyterm', 'linux')).toBe(
+      path.join(testHomeDir, '.local', 'share', 'club.geekfun.anyterm'),
+    );
+    expect(appDataDir('club.geekfun.anyterm', 'win32')).toBe(
+      path.join(testHomeDir, 'AppData', 'Roaming', 'club.geekfun.anyterm'),
+    );
+  });
+});
+
 describe('KNOWN_BACKENDS', () => {
-  it('lists dockit and sqlkit with env vars and default ports', () => {
+  it('lists dockit, sqlkit, and anyterm with env vars and default ports', () => {
     expect(KNOWN_BACKENDS.map(b => b.name)).toEqual(['dockit', 'sqlkit', 'anyterm']);
     expect(KNOWN_BACKENDS[0]).toMatchObject({
       name: 'dockit',
       envVar: 'DOCKIT_MCP_PORT',
       defaultPort: 9120,
+      requiresAuthToken: false,
+      supportsConnections: true,
     });
     expect(KNOWN_BACKENDS[1]).toMatchObject({
       name: 'sqlkit',
       envVar: 'SQLKIT_MCP_PORT',
       defaultPort: 9121,
+      requiresAuthToken: false,
+      supportsConnections: true,
     });
+    expect(KNOWN_BACKENDS[2]).toMatchObject({
+      name: 'anyterm',
+      envVar: 'ANYTERM_MCP_PORT',
+      dataDirEnvVar: 'ANYTERM_MCP_DATA_DIR',
+      defaultPort: 9122,
+      requiresAuthToken: true,
+      supportsConnections: false,
+    });
+    expect(KNOWN_BACKENDS[2].invokeTimeoutMs).toBeGreaterThanOrEqual(60_000);
   });
 });
 

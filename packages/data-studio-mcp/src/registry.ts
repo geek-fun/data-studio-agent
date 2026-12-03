@@ -2,14 +2,13 @@ import { createBackendClient, probeBackend, type BackendClient } from './backend
 import { listConnections, type MergedConnection } from './connections.js';
 import {
   discoverBackends,
+  getBackendConfig,
   KNOWN_BACKENDS,
-  TRAY_STATUS_HINT,
   launchHint,
-  displayName,
   type BackendInfo,
   type BackendName,
 } from './discovery.js';
-import { buildToolCatalog, type McpToolDef, type Route } from './tools.js';
+import { buildToolCatalog, type CatalogFailure, type McpToolDef, type Route } from './tools.js';
 import { SERVER_VERSION, type BackendStatus, type RegistrySnapshot } from './status.js';
 
 export type BackendRegistryOptions = {
@@ -87,11 +86,12 @@ export class BackendRegistry {
     const candidates = this.discover();
     const reachable = await this.probeAll(candidates);
     const connected = candidates.filter(c => reachable.has(c.name));
-    const { tools, routeMap } = await buildToolCatalog(connected);
+    const { tools, routeMap, failedBackends } = await buildToolCatalog(connected);
+    const active = connected.filter(b => !failedBackends.has(b.name));
 
-    this.clients = new Map(connected.map(b => [b.name, createBackendClient(b)]));
-    this.statuses = this.buildStatuses(candidates, reachable, tools);
-    this.connections = await this.collectConnections(connected);
+    this.clients = new Map(active.map(b => [b.name, createBackendClient(b)]));
+    this.statuses = this.buildStatuses(candidates, reachable, failedBackends, tools);
+    this.connections = await this.collectConnections(active);
 
     const signature = tools
       .map(t => t.name)
@@ -131,7 +131,12 @@ export class BackendRegistry {
 
   private async probeAll(candidates: readonly BackendInfo[]): Promise<Set<BackendName>> {
     const results = await Promise.all(
-      candidates.map(async c => ({ name: c.name, ok: await this.probe(c) })),
+      candidates.map(async c => {
+        if (getBackendConfig(c.name).requiresAuthToken && !c.accessToken) {
+          return { name: c.name, ok: false };
+        }
+        return { name: c.name, ok: await this.probe(c) };
+      }),
     );
     return new Set(results.filter(r => r.ok).map(r => r.name));
   }
@@ -139,31 +144,43 @@ export class BackendRegistry {
   private buildStatuses(
     candidates: readonly BackendInfo[],
     reachable: ReadonlySet<BackendName>,
+    failedBackends: ReadonlyMap<BackendName, CatalogFailure>,
     tools: readonly McpToolDef[],
   ): BackendStatus[] {
     return KNOWN_BACKENDS.map(cfg => {
       const candidate = candidates.find(c => c.name === cfg.name);
-      const startHint =
-        cfg.name === 'anyterm'
-          ? 'Enable local MCP clients in AnyTerm under Agents → Client access.'
-          : TRAY_STATUS_HINT;
-      const connected = reachable.has(cfg.name);
 
       if (!candidate) {
+        const parts = [
+          `${cfg.displayName} is not running or its port file is missing.`,
+          `${launchHint(cfg.name)} and ${cfg.enableAction}, or set ${cfg.envVar}.`,
+        ];
+        if (cfg.appendStatusHintWhenMissing) {
+          parts.push(cfg.statusHint);
+        }
         return {
           name: cfg.name,
           port: null,
           baseUrl: null,
           status: 'unavailable',
           toolCount: 0,
+          hint: parts.join(' '),
+        };
+      }
+      if (cfg.requiresAuthToken && !candidate.accessToken) {
+        return {
+          name: cfg.name,
+          port: candidate.port,
+          baseUrl: candidate.baseUrl,
+          status: 'unavailable',
+          toolCount: 0,
           hint: [
-            `${displayName(cfg.name)} is not running or its port file is missing.`,
-            `${launchHint(cfg.name)} and enable MCP Bridge auto-start, or set ${cfg.envVar}.`,
-            startHint,
+            `${cfg.displayName} bridge on port ${candidate.port} is missing a valid access token (mcp-token).`,
+            cfg.statusHint,
           ].join(' '),
         };
       }
-      if (!connected) {
+      if (!reachable.has(cfg.name)) {
         return {
           name: cfg.name,
           port: candidate.port,
@@ -173,8 +190,28 @@ export class BackendRegistry {
           hint: [
             `Port file points to ${candidate.port} but no bridge is responding.`,
             `${launchHint(cfg.name)}. Once the bridge is running, its tools appear automatically.`,
-            TRAY_STATUS_HINT,
+            cfg.statusHint,
           ].join(' '),
+        };
+      }
+      const catalogFailure = failedBackends.get(cfg.name);
+      if (catalogFailure) {
+        const isAuthError = catalogFailure.status === 401 || catalogFailure.status === 403;
+        return {
+          name: cfg.name,
+          port: candidate.port,
+          baseUrl: candidate.baseUrl,
+          status: 'unavailable',
+          toolCount: 0,
+          hint: isAuthError
+            ? [
+                `${cfg.displayName} bridge on port ${candidate.port} rejected the request (HTTP ${catalogFailure.status}).`,
+                cfg.authRejectedHint ?? cfg.statusHint,
+              ].join(' ')
+            : [
+                `${cfg.displayName} bridge on port ${candidate.port} failed to load tools (${catalogFailure.message}).`,
+                cfg.statusHint,
+              ].join(' '),
         };
       }
       return {

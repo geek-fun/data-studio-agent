@@ -1,6 +1,21 @@
 import { describe, it, expect, afterAll } from 'vitest';
-import { createServer, type Server } from 'node:http';
-import { createBackendClient, probeBackend } from '../src/backends.js';
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import { BridgeHttpError, createBackendClient, probeBackend } from '../src/backends.js';
+
+const extraServers: Server[] = [];
+
+const startCustomServer = (
+  handler: (req: IncomingMessage, res: ServerResponse) => void,
+): Promise<number> => {
+  return new Promise(resolve => {
+    const server = createServer(handler);
+    extraServers.push(server);
+    server.listen(0, '127.0.0.1', () => {
+      const addr = server.address();
+      resolve(typeof addr === 'object' ? addr!.port : 0);
+    });
+  });
+};
 
 let mockServer: Server | null = null;
 let mockPort = 0;
@@ -56,6 +71,7 @@ const startMock = (failTools = false): Promise<number> => {
 
 afterAll(() => {
   mockServer?.close();
+  extraServers.forEach(s => s.close());
 });
 
 describe('BackendClient', () => {
@@ -171,6 +187,80 @@ describe('BackendClient', () => {
     expect(client.name).toBe('dockit');
     expect(client.baseUrl).toBe('http://127.0.0.1:9120');
   });
+
+  it('sends Bearer authorization header for authenticated backends on /tools and /invoke', async () => {
+    const seenAuth: Record<string, string | undefined> = {};
+    const token = 'a'.repeat(64);
+    const port = await startCustomServer((req, res) => {
+      seenAuth[req.url ?? ''] = req.headers.authorization;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      if (req.url === '/tools') {
+        res.end(JSON.stringify({ tools: [], connections: [] }));
+      } else {
+        res.end(JSON.stringify({ status: 200, data: { ok: true } }));
+      }
+    });
+
+    const client = createBackendClient({
+      name: 'anyterm',
+      port,
+      baseUrl: `http://127.0.0.1:${port}`,
+      accessToken: token,
+    });
+
+    await client.listTools();
+    await client.invokeTool('anyterm__list_connections', {});
+    expect(seenAuth['/tools']).toBe(`Bearer ${token}`);
+    expect(seenAuth['/invoke']).toBe(`Bearer ${token}`);
+  });
+
+  it('rejects redirects on authenticated /tools and /invoke requests', async () => {
+    let targetHit = false;
+    const targetPort = await startCustomServer((_req, res) => {
+      targetHit = true;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ tools: [], connections: [] }));
+    });
+    const port = await startCustomServer((_req, res) => {
+      res.writeHead(307, { Location: `http://127.0.0.1:${targetPort}/steal` });
+      res.end();
+    });
+
+    const client = createBackendClient({
+      name: 'anyterm',
+      port,
+      baseUrl: `http://127.0.0.1:${port}`,
+      accessToken: 'a'.repeat(64),
+    });
+
+    await expect(client.listTools()).rejects.toThrow();
+    await expect(client.invokeTool('anyterm__list_connections', {})).rejects.toThrow();
+    expect(targetHit).toBe(false);
+  });
+
+  it('throws BridgeHttpError with HTTP status when /tools returns 403', async () => {
+    const port = await startCustomServer((_req, res) => {
+      res.writeHead(403, 'Forbidden');
+      res.end();
+    });
+
+    const client = createBackendClient({
+      name: 'anyterm',
+      port,
+      baseUrl: `http://127.0.0.1:${port}`,
+      accessToken: 'a'.repeat(64),
+    });
+
+    await expect(client.listTools()).rejects.toMatchObject({
+      name: 'BridgeHttpError',
+      status: 403,
+    });
+    try {
+      await client.listTools();
+    } catch (err) {
+      expect(err).toBeInstanceOf(BridgeHttpError);
+    }
+  });
 });
 
 describe('probeBackend', () => {
@@ -187,5 +277,76 @@ describe('probeBackend', () => {
   it('returns false for an unreachable backend', async () => {
     const ok = await probeBackend({ name: 'dockit', port: 1, baseUrl: 'http://127.0.0.1:1' });
     expect(ok).toBe(false);
+  });
+
+  it('returns false for AnyTerm when accessToken is missing', async () => {
+    const port = await startCustomServer((_req, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ status: 'ok', app: 'anyterm' }));
+    });
+    const ok = await probeBackend({
+      name: 'anyterm',
+      port,
+      baseUrl: `http://127.0.0.1:${port}`,
+    });
+    expect(ok).toBe(false);
+  });
+
+  it('verifies AnyTerm /health app identity and rejects non-2xx, wrong app, and redirects', async () => {
+    const token = 'a'.repeat(64);
+    const okPort = await startCustomServer((req, res) => {
+      if (req.url === '/health') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ status: 'ok', app: 'anyterm' }));
+      } else {
+        res.writeHead(404);
+        res.end();
+      }
+    });
+    const wrongAppPort = await startCustomServer((_req, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ status: 'ok', app: 'other' }));
+    });
+    const errorPort = await startCustomServer((_req, res) => {
+      res.writeHead(503);
+      res.end();
+    });
+    const redirectPort = await startCustomServer((_req, res) => {
+      res.writeHead(307, { Location: `http://127.0.0.1:${okPort}/health` });
+      res.end();
+    });
+
+    expect(
+      await probeBackend({
+        name: 'anyterm',
+        port: okPort,
+        baseUrl: `http://127.0.0.1:${okPort}`,
+        accessToken: token,
+      }),
+    ).toBe(true);
+    expect(
+      await probeBackend({
+        name: 'anyterm',
+        port: wrongAppPort,
+        baseUrl: `http://127.0.0.1:${wrongAppPort}`,
+        accessToken: token,
+      }),
+    ).toBe(false);
+    expect(
+      await probeBackend({
+        name: 'anyterm',
+        port: errorPort,
+        baseUrl: `http://127.0.0.1:${errorPort}`,
+        accessToken: token,
+      }),
+    ).toBe(false);
+    expect(
+      await probeBackend({
+        name: 'anyterm',
+        port: redirectPort,
+        baseUrl: `http://127.0.0.1:${redirectPort}`,
+        accessToken: token,
+      }),
+    ).toBe(false);
   });
 });

@@ -336,4 +336,41 @@ mod tests {
             "https://api.openai.com/v1/models"
         );
     }
+
+    #[test]
+    fn test_build_headers_anthropic_sets_version_and_sensitive_key() {
+        let headers = build_headers(&json!({
+            "apiCompatibility": "anthropic",
+            "apiKey": "sk-ant-fixture"
+        }))
+        .unwrap();
+        assert_eq!(headers.get("anthropic-version").unwrap(), "2023-06-01");
+        let key = headers.get("x-api-key").unwrap();
+        assert_eq!(key, "sk-ant-fixture");
+        assert!(key.is_sensitive());
+        assert!(headers.get("authorization").is_none());
+    }
+
+    #[test]
+    fn test_build_headers_openai_marks_authorization_sensitive() {
+        let headers = build_headers(&json!({
+            "apiCompatibility": "openai-compatible",
+            "apiKey": "sk-openai-fixture"
+        }))
+        .unwrap();
+        assert!(headers.get("anthropic-version").is_none());
+        let auth = headers.get("authorization").unwrap();
+        assert_eq!(auth, "Bearer sk-openai-fixture");
+        assert!(auth.is_sensitive());
+    }
+
+    #[test]
+    fn test_build_headers_local_omits_auth_and_anthropic_version() {
+        let headers = build_headers(&json!({
+            "apiCompatibility": "local",
+            "apiKey": "unused"
+        }))
+        .unwrap();
+        assert!(headers.is_empty());
+    }
 }

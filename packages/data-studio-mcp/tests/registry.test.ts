@@ -1,7 +1,7 @@
 import { describe, it, expect, afterEach } from 'vitest';
 import { createServer, type Server } from 'node:http';
 import { BackendRegistry } from '../src/registry.js';
-import { launchHint, type BackendInfo } from '../src/discovery.js';
+import { ANYTERM_ACCESS_HINT, launchHint, type BackendInfo } from '../src/discovery.js';
 
 const mockServers: Server[] = [];
 const registries: BackendRegistry[] = [];
@@ -70,11 +70,20 @@ describe('BackendRegistry', () => {
     expect(snap.statuses[0].hint).toBe(
       `DocKit is not running or its port file is missing. ${launchHint('dockit')} and enable MCP Bridge auto-start, or set DOCKIT_MCP_PORT. Its tray icon shows the MCP Bridge status.`,
     );
+    expect(snap.statuses[2].hint).toBe(
+      `AnyTerm is not running or its port file is missing. ${launchHint('anyterm')} and enable local MCP clients under Agents → Client access, or set ANYTERM_MCP_PORT.`,
+    );
   });
 
   it('S2b: reports discovered-but-unreachable backends with their port and a hint', async () => {
     const candidates: BackendInfo[] = [
       { name: 'sqlkit', port: 9121, baseUrl: 'http://127.0.0.1:9121' },
+      {
+        name: 'anyterm',
+        port: 9122,
+        baseUrl: 'http://127.0.0.1:9122',
+        accessToken: 'a'.repeat(64),
+      },
     ];
     const registry = makeRegistry({ candidates, reachable: new Set() });
     await registry.start();
@@ -85,6 +94,67 @@ describe('BackendRegistry', () => {
     expect(sqlkit?.hint).toBe(
       `Port file points to 9121 but no bridge is responding. ${launchHint('sqlkit')}. Once the bridge is running, its tools appear automatically. Its tray icon shows the MCP Bridge status.`,
     );
+
+    const anyterm = registry.snapshot().statuses.find(s => s.name === 'anyterm');
+    expect(anyterm?.status).toBe('unavailable');
+    expect(anyterm?.port).toBe(9122);
+    expect(anyterm?.hint).toBe(
+      `Port file points to 9122 but no bridge is responding. ${launchHint('anyterm')}. Once the bridge is running, its tools appear automatically. ${ANYTERM_ACCESS_HINT}`,
+    );
+  });
+
+  it('reports missing or invalid AnyTerm access token accurately instead of unreachable', async () => {
+    const candidates: BackendInfo[] = [
+      { name: 'anyterm', port: 9122, baseUrl: 'http://127.0.0.1:9122' },
+    ];
+    const registry = makeRegistry({ candidates, reachable: new Set(['anyterm']) });
+    await registry.start();
+    const snap = registry.snapshot();
+
+    const anyterm = snap.statuses.find(s => s.name === 'anyterm');
+    expect(anyterm?.status).toBe('unavailable');
+    expect(anyterm?.port).toBe(9122);
+    expect(anyterm?.hint).toContain('missing a valid access token');
+    expect(anyterm?.hint).toContain(ANYTERM_ACCESS_HINT);
+    expect(snap.clients.has('anyterm')).toBe(false);
+  });
+
+  it('marks AnyTerm unavailable when /health succeeds but /tools returns 403', async () => {
+    const port = await new Promise<number>(resolve => {
+      const server = createServer((req, res) => {
+        if (req.method === 'POST' && req.url === '/tools') {
+          res.writeHead(403, 'Forbidden');
+          res.end();
+        } else {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ status: 'ok', app: 'anyterm' }));
+        }
+      });
+      mockServers.push(server);
+      server.listen(0, '127.0.0.1', () => {
+        const addr = server.address();
+        resolve(typeof addr === 'object' ? addr!.port : 0);
+      });
+    });
+
+    const candidates: BackendInfo[] = [
+      {
+        name: 'anyterm',
+        port,
+        baseUrl: `http://127.0.0.1:${port}`,
+        accessToken: 'a'.repeat(64),
+      },
+    ];
+    const registry = makeRegistry({ candidates, reachable: new Set(['anyterm']) });
+    await registry.start();
+    const snap = registry.snapshot();
+
+    const anyterm = snap.statuses.find(s => s.name === 'anyterm');
+    expect(anyterm?.status).toBe('unavailable');
+    expect(anyterm?.toolCount).toBe(0);
+    expect(anyterm?.hint).toContain('HTTP 403');
+    expect(anyterm?.hint).toContain('Agents → Client access');
+    expect(snap.clients.has('anyterm')).toBe(false);
   });
 
   it('S6: registers tools from reachable backends and marks them connected', async () => {
