@@ -4,137 +4,121 @@ on:
   push:
     branches: [master]
     paths:
-      - 'packages/data-studio-mcp/**'
+      - 'packages/data-studio-mcp/package.json'
   workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
-  check-version:
-    name: Check version
+  release:
+    name: Release MCP package
+    if: github.ref == 'refs/heads/master'
     runs-on: ubuntu-latest
-    outputs:
-      version: ${{ steps.version.outputs.version }}
-      is_new: ${{ steps.version.outputs.is_new }}
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          fetch-depth: 0
-
-      - name: Read version and check tag
-        id: version
-        run: |
-          VERSION=$(node -p "require('./packages/data-studio-mcp/package.json').version")
-          echo "version=$VERSION" >> $GITHUB_OUTPUT
-          TAG="data-studio-mcp-v$VERSION"
-          if git tag --list | grep -qx "$TAG"; then
-            echo "Tag $TAG already exists, skipping"
-            echo "is_new=false" >> $GITHUB_OUTPUT
-          else
-            echo "New version: $VERSION"
-            echo "is_new=true" >> $GITHUB_OUTPUT
-          fi
-
-  publish:
-    name: Release data-studio-mcp-v${{ needs.check-version.outputs.version }}
-    needs: check-version
-    if: needs.check-version.outputs.is_new == 'true'
-    runs-on: ubuntu-latest
+    timeout-minutes: 20
     permissions:
       contents: write
       id-token: write
     steps:
       - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
 
       - uses: actions/setup-node@v4
         with:
-          # Node 24 bundles npm 11.5.1+ — required for npm OIDC trusted publishing
+          # Node 24 bundles npm 11.5.1+ for npm trusted publishing.
           node-version: 24
           registry-url: 'https://registry.npmjs.org'
           cache: 'npm'
           cache-dependency-path: packages/data-studio-mcp/package-lock.json
 
-      - name: Install dependencies
-        working-directory: packages/data-studio-mcp
-        run: npm ci
+      - name: Plan release
+        id: plan
+        env:
+          BEFORE_SHA: ${{ github.event.before }}
+        run: node .github/scripts/mcp-release.mjs plan
 
-      - name: Lint check
+      - name: Build and test package
+        if: steps.plan.outputs.publish_npm == 'true'
         working-directory: packages/data-studio-mcp
-        run: npm run lint:check
-
-      - name: Typecheck
-        working-directory: packages/data-studio-mcp
-        run: npx tsc --noEmit
-
-      - name: Build
-        working-directory: packages/data-studio-mcp
-        run: npm run build
-
-      - name: Test
-        working-directory: packages/data-studio-mcp
-        run: npm test
+        run: |
+          npm ci
+          npm run lint:check
+          npm run typecheck
+          npm run build
+          npm test
 
       - name: Publish to npm
+        if: steps.plan.outputs.publish_npm == 'true'
         working-directory: packages/data-studio-mcp
         run: npm publish --access public --provenance
 
-      - name: Wait for npm package availability
+      - name: Verify npm package and source
+        if: steps.plan.outputs.version != ''
         env:
-          VERSION: ${{ needs.check-version.outputs.version }}
+          RELEASE_SOURCE: ${{ steps.plan.outputs.source }}
+        run: node .github/scripts/mcp-release.mjs wait-npm "$RELEASE_SOURCE"
+
+      - name: Check MCP Registry
+        if: steps.plan.outputs.version != ''
+        id: registry
         run: |
-          URL="https://registry.npmjs.org/@geek-fun/data-studio-mcp/${VERSION}"
-          for i in $(seq 1 24); do
-            STATUS=$(curl -s -o /dev/null -w "%{http_code}" "$URL")
-            if [ "$STATUS" = "200" ]; then
-              echo "npm registry returned 200 for @geek-fun/data-studio-mcp@${VERSION}"
-              exit 0
-            fi
-            echo "Attempt ${i}/24: got HTTP ${STATUS} from ${URL}, waiting 5s..."
-            sleep 5
-          done
-          echo "Timed out waiting for @geek-fun/data-studio-mcp@${VERSION} on npm" >&2
-          exit 1
+          registered=$(node .github/scripts/mcp-release.mjs registry-status)
+          echo "registered=$registered" >> "$GITHUB_OUTPUT"
 
       - name: Publish to MCP Registry
-        working-directory: packages/data-studio-mcp
+        if: steps.registry.outputs.registered == 'false'
+        shell: bash
         run: |
-          curl -L "https://github.com/modelcontextprotocol/registry/releases/latest/download/mcp-publisher_$(uname -s | tr '[:upper:]' '[:lower:]')_$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/').tar.gz" | tar xz mcp-publisher
-          sudo mv mcp-publisher /usr/local/bin/
-          mcp-publisher login github-oidc
-          for i in 1 2 3; do
-            if mcp-publisher publish; then
+          architecture=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')
+          archive="mcp-publisher_linux_${architecture}.tar.gz"
+          curl --fail --silent --show-error --location --retry 3 \
+            "https://github.com/modelcontextprotocol/registry/releases/latest/download/$archive" |
+            tar -xz -C "$RUNNER_TEMP" mcp-publisher
+          publisher="$RUNNER_TEMP/mcp-publisher"
+          "$publisher" login github-oidc
+          for attempt in 1 2 3; do
+            if "$publisher" publish packages/data-studio-mcp/server.json; then
               exit 0
             fi
-            if [ "$i" -lt 3 ]; then
-              echo "mcp-publisher publish attempt ${i}/3 failed, retrying in 10s..."
+            if [[ "$(node .github/scripts/mcp-release.mjs registry-status)" == 'true' ]]; then
+              exit 0
+            fi
+            if [[ "$attempt" -lt 3 ]]; then
               sleep 10
             fi
           done
           exit 1
 
       - name: Create tag and GitHub release
+        if: steps.plan.outputs.version != ''
         uses: actions/github-script@v7
         env:
-          VERSION: ${{ needs.check-version.outputs.version }}
+          VERSION: ${{ steps.plan.outputs.version }}
+          RELEASE_SOURCE: ${{ steps.plan.outputs.source }}
         with:
           script: |
-            const tag = `data-studio-mcp-v${process.env.VERSION}`;
-
-            await github.rest.git.createRef({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              ref: `refs/tags/${tag}`,
-              sha: context.sha,
-            });
-
+            const repo = context.repo;
+            const version = process.env.VERSION;
+            const tag = `data-studio-mcp-v${version}`;
+            try {
+              await github.rest.repos.getReleaseByTag({ ...repo, tag });
+              core.info(`Release ${tag} already exists`);
+              return;
+            } catch (error) {
+              if (error.status !== 404) throw error;
+            }
             await github.rest.repos.createRelease({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
+              ...repo,
               tag_name: tag,
-              name: `@geek-fun/data-studio-mcp v${process.env.VERSION}`,
-              body: `## Install\n\n\`\`\`bash\nnpx @geek-fun/data-studio-mcp\n\`\`\`\n\nRequires [dockit](https://github.com/geek-fun/dockit) or [sqlkit](https://github.com/geek-fun/sqlkit) running on the same machine.`,
-              draft: false,
-              prerelease: false,
+              target_commitish: process.env.RELEASE_SOURCE,
+              name: `@geek-fun/data-studio-mcp v${version}`,
+              body: [
+                '## Install',
+                '',
+                '```bash',
+                `npx @geek-fun/data-studio-mcp@${version}`,
+                '```',
+              ].join('\n'),
             });
