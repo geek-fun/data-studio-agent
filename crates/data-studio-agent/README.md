@@ -267,3 +267,16 @@ cargo fmt --all -- --check
 ## License
 
 Apache 2.0 — see [LICENSE](../../LICENSE).
+
+## SSH networking
+
+Enable the optional `net` feature to connect through ordered SSH jump hosts,
+forward local or remote TCP ports, or expose a local SOCKS5 and HTTP CONNECT
+listener. Intermediate SSH hops use channels within the preceding connection.
+
+Use `SshChain` for a terminal or a single authenticated SSH route. Use
+`TunnelPool` for managed local forwards that share routes, keep their listener
+port through reconnects, and release the listener when the final owner leaves.
+The application supplies its own `AuthProvider` and `HostKeyVerifier`. The
+built-in `KnownHosts` verifier pins keys to an application-owned OpenSSH
+`known_hosts` file and supports clearing a pin before reconnecting.
