@@ -13,6 +13,9 @@ pub mod tool_executor;
 pub mod tools;
 pub mod traits;
 
+#[cfg(feature = "net")]
+pub mod net;
+
 #[cfg(feature = "sqlite-storage")]
 pub mod storage;
 
