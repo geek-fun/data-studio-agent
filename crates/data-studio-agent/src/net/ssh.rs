@@ -10,10 +10,12 @@ use tokio::time::timeout;
 
 use super::{
     auth::AuthProvider,
-    dial::{Dialer, Direct, HttpConnectClient, Socks5Client, SshDialer},
+    dial::{
+        AuthorizedHttpConnectClient, Dialer, Direct, HttpConnectClient, Socks5Client, SshDialer,
+    },
     forward::{self, ForwardSpec, RemoteRoutes, RunningTunnel},
     known_hosts::HostKeyVerifier,
-    proxy::system_proxy_for,
+    proxy::resolve_system_proxy,
     route::{Endpoint, HostPort, ProxyHop, Route},
     NetError,
 };
@@ -36,7 +38,14 @@ impl client::Handler for SshHandler {
         key: &russh::keys::PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
         if let Some(verifier) = &self.verifier {
-            if let Err(error) = verifier.verify(&self.endpoint, &key.public_key()) {
+            let verifier = Arc::clone(verifier);
+            let endpoint = self.endpoint.clone();
+            let public_key = key.public_key();
+            let outcome =
+                tokio::task::spawn_blocking(move || verifier.verify(&endpoint, &public_key))
+                    .await
+                    .unwrap_or_else(|error| Err(NetError::HostTrust(error.to_string())));
+            if let Err(error) = outcome {
                 *self.verification_error.lock().unwrap() = Some(error);
                 return Ok(false);
             }
@@ -246,8 +255,12 @@ pub fn route_dialer(
             credentials: None,
             timeout,
         }),
-        Some(ProxyHop::System) => match system_proxy_for(&target.host, target.port) {
-            Some(url) => Arc::new(HttpConnectClient { url, timeout }),
+        Some(ProxyHop::System) => match resolve_system_proxy(&target.host, target.port) {
+            Some(proxy) => Arc::new(AuthorizedHttpConnectClient {
+                url: proxy.uri,
+                basic_auth: proxy.basic_auth,
+                timeout,
+            }),
             None => Arc::new(Direct),
         },
         None => Arc::new(Direct),

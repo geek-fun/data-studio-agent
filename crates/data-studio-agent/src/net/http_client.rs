@@ -4,6 +4,7 @@ use std::time::Duration;
 use base64::Engine;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
+use zeroize::Zeroizing;
 
 use super::{
     dial::{authority, read_head, unbracket, PrefixedStream},
@@ -17,12 +18,25 @@ pub async fn connect_via_http_proxy(
     target_port: u16,
     timeout: Duration,
 ) -> Result<Box<dyn DuplexStream>, String> {
+    connect_via_http_proxy_with_auth(proxy_url, None, target_host, target_port, timeout).await
+}
+
+/// Establishes a TCP stream through an HTTP CONNECT proxy, optionally using a
+/// precomputed `Proxy-Authorization` header value (for system proxies where
+/// `hyper-util` strips credentials from the URI).
+pub(crate) async fn connect_via_http_proxy_with_auth(
+    proxy_url: &str,
+    precomputed_auth: Option<&str>,
+    target_host: &str,
+    target_port: u16,
+    timeout: Duration,
+) -> Result<Box<dyn DuplexStream>, String> {
     let parsed = url::Url::parse(proxy_url).map_err(|e| format!("Invalid proxy URL: {}", e))?;
     if parsed.scheme() != "http" {
         return Err(format!("Only http:// proxy URLs are supported, got '{}'", parsed.scheme()));
     }
     let proxy_host = unbracket(parsed.host_str().ok_or("Proxy URL missing host")?);
-    let proxy_port = parsed.port_or_known_default().unwrap_or(8080);
+    let proxy_port = parsed.port_or_known_default().unwrap_or(80);
 
     let mut stream = tokio::time::timeout(timeout, TcpStream::connect((proxy_host, proxy_port)))
         .await
@@ -30,21 +44,35 @@ pub async fn connect_via_http_proxy(
         .map_err(|e| {
             format!("Failed to connect to HTTP proxy {}:{}: {}", proxy_host, proxy_port, e)
         })?;
+    let _ = stream.set_nodelay(true);
 
     let authority = authority(target_host, target_port)?;
-    let mut request = format!("CONNECT {} HTTP/1.1\r\nHost: {}\r\n", authority, authority);
+    let mut request =
+        Zeroizing::new(format!("CONNECT {} HTTP/1.1\r\nHost: {}\r\n", authority, authority));
     // url::Url keeps credentials percent-encoded; proxies expect the raw
-    // form in Proxy-Authorization, so decode before base64. A missing
-    // password still emits "user:" (some proxies accept username-only).
+    // form in Proxy-Authorization, so decode before base64. Both username-only
+    // ("user:") and password-only (":token") forms are forwarded.
     let user = parsed.username();
-    if !user.is_empty() {
-        let user = percent_encoding::percent_decode_str(user).decode_utf8_lossy();
-        let pass = parsed
-            .password()
-            .map(|p| percent_encoding::percent_decode_str(p).decode_utf8_lossy())
-            .unwrap_or_default();
-        let creds = base64::engine::general_purpose::STANDARD.encode(format!("{}:{}", user, pass));
-        request.push_str(&format!("Proxy-Authorization: Basic {}\r\n", creds));
+    if !user.is_empty() || parsed.password().is_some() {
+        let user = Zeroizing::new(
+            percent_encoding::percent_decode_str(user).decode_utf8_lossy().into_owned(),
+        );
+        let pass = Zeroizing::new(
+            parsed
+                .password()
+                .map(|p| percent_encoding::percent_decode_str(p).decode_utf8_lossy().into_owned())
+                .unwrap_or_default(),
+        );
+        let raw = Zeroizing::new(format!("{}:{}", user.as_str(), pass.as_str()));
+        let creds =
+            Zeroizing::new(base64::engine::general_purpose::STANDARD.encode(raw.as_bytes()));
+        request.push_str("Proxy-Authorization: Basic ");
+        request.push_str(creds.as_str());
+        request.push_str("\r\n");
+    } else if let Some(header_value) = precomputed_auth {
+        request.push_str("Proxy-Authorization: ");
+        request.push_str(header_value);
+        request.push_str("\r\n");
     }
     request.push_str("\r\n");
 
@@ -265,5 +293,31 @@ mod tests {
         let mut banner = [0u8; 21]; // "SSH-2.0-OpenSSH_9.0" + CRLF
         stream.read_exact(&mut banner).await.unwrap();
         assert_eq!(&banner[..21], b"SSH-2.0-OpenSSH_9.0\r\n", "banner bytes preserved");
+    }
+
+    #[tokio::test]
+    async fn connect_via_http_proxy_password_only_and_precomputed_auth() {
+        let (port, rx) = fake_proxy(true, "HTTP/1.1 200 Connection established\r\n\r\n").await;
+        connect_via_http_proxy(
+            &format!("http://:token123@127.0.0.1:{}", port),
+            "target.corp",
+            22,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("password-only auth must succeed");
+        assert!(rx.await.unwrap(), "Proxy-Authorization must be sent for password-only URL");
+
+        let (port, rx) = fake_proxy(true, "HTTP/1.1 200 Connection established\r\n\r\n").await;
+        connect_via_http_proxy_with_auth(
+            &format!("http://127.0.0.1:{}", port),
+            Some("Basic dXNlcjpzZWNyZXQ="),
+            "target.corp",
+            22,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("precomputed auth must succeed");
+        assert!(rx.await.unwrap(), "precomputed Proxy-Authorization must be sent");
     }
 }

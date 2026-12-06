@@ -1,11 +1,14 @@
 //! Local, dynamic, and remote SSH forwarding.
 
 use std::{
-    collections::HashMap,
+    collections::{hash_map::Entry, HashMap},
     io,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
     task::{Context, Poll},
     time::Duration,
 };
@@ -20,7 +23,7 @@ use tokio::{
     net::{TcpListener, TcpStream},
     sync::mpsc,
     task::{JoinHandle, JoinSet},
-    time::timeout,
+    time::{sleep, timeout},
 };
 
 use super::{
@@ -34,6 +37,8 @@ use super::{
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
+
 #[derive(Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Traffic {
@@ -41,7 +46,22 @@ pub struct Traffic {
     pub error: Option<String>,
 }
 
-type Counters = Arc<Mutex<Traffic>>;
+#[derive(Default)]
+struct TrafficState {
+    bytes: AtomicU64,
+    error: Mutex<Option<String>>,
+}
+
+impl TrafficState {
+    fn snapshot(&self) -> Traffic {
+        Traffic {
+            bytes: self.bytes.load(Ordering::Relaxed),
+            error: self.error.lock().unwrap().clone(),
+        }
+    }
+}
+
+type Counters = Arc<TrafficState>;
 
 struct Metered(Box<dyn DuplexStream>, Counters);
 
@@ -53,7 +73,10 @@ impl AsyncRead for Metered {
     ) -> Poll<io::Result<()>> {
         let before = buffer.filled().len();
         let result = Pin::new(&mut *self.0).poll_read(cx, buffer);
-        self.1.lock().unwrap().bytes += (buffer.filled().len() - before) as u64;
+        let delta = (buffer.filled().len() - before) as u64;
+        if delta > 0 {
+            self.1.bytes.fetch_add(delta, Ordering::Relaxed);
+        }
         result
     }
 }
@@ -66,7 +89,7 @@ impl AsyncWrite for Metered {
     ) -> Poll<io::Result<usize>> {
         let result = Pin::new(&mut *self.0).poll_write(cx, data);
         if let Poll::Ready(Ok(written)) = result {
-            self.1.lock().unwrap().bytes += written as u64;
+            self.1.bytes.fetch_add(written as u64, Ordering::Relaxed);
         }
         result
     }
@@ -103,6 +126,39 @@ impl RemoteRoutes {
         slot.send(channel.into_stream());
         true
     }
+
+    fn insert_vacant(&self, addr: SocketAddr, sender: Incoming) -> bool {
+        let mut routes = self.0.lock().unwrap();
+        match routes.entry(addr) {
+            Entry::Vacant(slot) => {
+                slot.insert(sender);
+                true
+            },
+            Entry::Occupied(_) => false,
+        }
+    }
+
+    fn remove_if_same(&self, addr: &SocketAddr, sender: &Incoming) {
+        let mut routes = self.0.lock().unwrap();
+        if routes.get(addr).is_some_and(|existing| existing.same_channel(sender)) {
+            routes.remove(addr);
+        }
+    }
+}
+
+struct RouteReservation {
+    routes: RemoteRoutes,
+    addr: SocketAddr,
+    sender: Incoming,
+    armed: bool,
+}
+
+impl Drop for RouteReservation {
+    fn drop(&mut self) {
+        if self.armed {
+            self.routes.remove_if_same(&self.addr, &self.sender);
+        }
+    }
 }
 
 async fn remote_loop(
@@ -134,7 +190,7 @@ async fn remote_loop(
 }
 
 fn report(counters: &Counters, result: Result<(), String>) {
-    counters.lock().unwrap().error = result.err();
+    *counters.error.lock().unwrap() = result.err();
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, Hash)]
@@ -155,6 +211,7 @@ pub enum ForwardSpec {
 struct RemoteBinding {
     ssh: Arc<Handle<SshHandler>>,
     routes: RemoteRoutes,
+    sender: Incoming,
 }
 
 pub struct RunningTunnel {
@@ -166,7 +223,7 @@ pub struct RunningTunnel {
 
 impl RunningTunnel {
     pub fn traffic(&self) -> Traffic {
-        self.counters.lock().unwrap().clone()
+        self.counters.snapshot()
     }
 
     pub fn is_running(&self) -> bool {
@@ -186,7 +243,7 @@ impl RunningTunnel {
             if !matches!(result, Ok(Ok(()))) && !remote.ssh.is_closed() {
                 return Err(NetError::Forward("FORWARD_REMOTE_CANCEL_FAILED".into()));
             }
-            remote.routes.0.lock().unwrap().remove(&self.listen);
+            remote.routes.remove_if_same(&self.listen, &remote.sender);
             self.remote = None;
         }
         self.task.abort();
@@ -199,7 +256,7 @@ impl Drop for RunningTunnel {
     fn drop(&mut self) {
         self.task.abort();
         if let Some(remote) = self.remote.take() {
-            remote.routes.0.lock().unwrap().remove(&self.listen);
+            remote.routes.remove_if_same(&self.listen, &remote.sender);
             if let Ok(runtime) = tokio::runtime::Handle::try_current() {
                 let listen = self.listen;
                 runtime.spawn(async move {
@@ -217,18 +274,35 @@ impl Drop for RunningTunnel {
     }
 }
 
+/// Request a remote TCP listener on `ssh` and forward accepted channels to `target`.
+///
+/// If the server does not answer `tcpip-forward` within 10 seconds, `ssh` is disconnected
+/// because the remote listening state is ambiguous.
 pub async fn start_remote(
     ssh: Arc<Handle<SshHandler>>,
     routes: RemoteRoutes,
     listen: HostPort,
     target: HostPort,
 ) -> Result<RunningTunnel, NetError> {
-    let ip = listen
-        .host
+    let ip: IpAddr = super::dial::unbracket(&listen.host)
         .parse()
         .map_err(|_| NetError::Forward("FORWARD_INVALID_LISTEN_ADDRESS".into()))?;
     let requested = u32::from(listen.port);
-    let allocated = match timeout(REQUEST_TIMEOUT, ssh.tcpip_forward(listen.host, requested)).await
+    let (send, receive) = mpsc::channel(32);
+    // Pre-register fixed ports before requesting tcpip-forward so immediate
+    // forwarded-tcpip opens are not rejected during the registration window.
+    let mut reservation = if listen.port != 0 {
+        let addr = SocketAddr::new(ip, listen.port);
+        if !routes.insert_vacant(addr, send.clone()) {
+            return Err(NetError::Forward(format!("FORWARD_PORT_IN_USE: {addr}")));
+        }
+        Some(RouteReservation { routes: routes.clone(), addr, sender: send.clone(), armed: true })
+    } else {
+        None
+    };
+
+    let allocated = match timeout(REQUEST_TIMEOUT, ssh.tcpip_forward(ip.to_string(), requested))
+        .await
     {
         Ok(Ok(allocated)) => allocated,
         Ok(Err(error)) => return Err(NetError::Forward(format!("FORWARD_REMOTE_BIND: {error}"))),
@@ -248,11 +322,22 @@ pub async fn start_remote(
         .filter(|port| *port != 0)
         .ok_or_else(|| NetError::Forward("FORWARD_REMOTE_BIND".into()))?;
     let listen = SocketAddr::new(ip, actual);
-    let (send, receive) = mpsc::channel(32);
-    routes.0.lock().unwrap().insert(listen, send);
+    if let Some(reservation) = reservation.as_mut() {
+        reservation.armed = false;
+    } else if !routes.insert_vacant(listen, send.clone()) {
+        let _ =
+            timeout(REQUEST_TIMEOUT, ssh.cancel_tcpip_forward(ip.to_string(), u32::from(actual)))
+                .await;
+        return Err(NetError::Forward(format!("FORWARD_PORT_IN_USE: {listen}")));
+    }
     let counters = Counters::default();
     let task = tokio::spawn(remote_loop(receive, target, counters.clone()));
-    Ok(RunningTunnel { listen, counters, task, remote: Some(RemoteBinding { ssh, routes }) })
+    Ok(RunningTunnel {
+        listen,
+        counters,
+        task,
+        remote: Some(RemoteBinding { ssh, routes, sender: send }),
+    })
 }
 
 #[derive(Clone)]
@@ -325,11 +410,41 @@ async fn local_loop(
                 }
                 Err(error) => {
                     report(&counters, Err(error.to_string()));
+                    if is_transient_accept_error(&error) {
+                        sleep(ACCEPT_BACKOFF).await;
+                        continue;
+                    }
                     return;
                 }
             },
         }
     }
+}
+
+fn is_transient_accept_error(error: &io::Error) -> bool {
+    if matches!(
+        error.kind(),
+        io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::Interrupted
+            | io::ErrorKind::WouldBlock
+            | io::ErrorKind::TimedOut
+            | io::ErrorKind::OutOfMemory
+    ) {
+        return true;
+    }
+    #[cfg(unix)]
+    if matches!(error.raw_os_error(), Some(23 | 24)) {
+        // ENFILE / EMFILE: back off instead of terminating the bound listener.
+        return true;
+    }
+    #[cfg(windows)]
+    if matches!(error.raw_os_error(), Some(10024 | 10055)) {
+        // WSAEMFILE / WSAENOBUFS
+        return true;
+    }
+    false
 }
 
 async fn relay_inbound(
@@ -361,8 +476,8 @@ async fn relay_inbound(
         };
     }
     if protocol == DynamicProtocol::Socks5 {
-        handle_socks5_conn(socket, outbound).await
+        handle_socks5_conn(socket, outbound, REQUEST_TIMEOUT).await
     } else {
-        handle_http_connect_conn(socket, outbound).await
+        handle_http_connect_conn(socket, outbound, REQUEST_TIMEOUT).await
     }
 }
