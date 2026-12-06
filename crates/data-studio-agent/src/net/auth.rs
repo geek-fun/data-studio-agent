@@ -1,6 +1,6 @@
 //! Non-interactive SSH authentication for applications with their own credential storage.
 
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{ffi::OsStr, path::PathBuf, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use russh::{
@@ -188,6 +188,47 @@ async fn authenticate_with_agent(
     authenticate_with_agent_inner(agent, session, username, timeout).await
 }
 
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WindowsAgentOrder {
+    ExplicitPipe,
+    PageantThenOpenSsh,
+    OpenSshThenPageant,
+}
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn windows_agent_order(socket: &str, ssh_auth_sock: Option<&OsStr>) -> WindowsAgentOrder {
+    if !socket.is_empty() {
+        WindowsAgentOrder::ExplicitPipe
+    } else if ssh_auth_sock.is_some_and(|value| !value.is_empty()) {
+        WindowsAgentOrder::OpenSshThenPageant
+    } else {
+        WindowsAgentOrder::PageantThenOpenSsh
+    }
+}
+
+#[cfg(windows)]
+async fn try_pageant(
+    session: &mut Handle<SshHandler>,
+    username: &str,
+    timeout: &Duration,
+) -> Result<(), String> {
+    let agent = AgentClient::connect_pageant().await.map_err(|e| format!("unavailable: {e}"))?;
+    authenticate_with_agent_inner(agent, session, username, timeout).await
+}
+
+#[cfg(windows)]
+async fn try_named_pipe(
+    pipe: &OsStr,
+    session: &mut Handle<SshHandler>,
+    username: &str,
+    timeout: &Duration,
+) -> Result<(), String> {
+    let agent =
+        AgentClient::connect_named_pipe(pipe).await.map_err(|e| format!("unavailable: {e}"))?;
+    authenticate_with_agent_inner(agent, session, username, timeout).await
+}
+
 #[cfg(windows)]
 async fn authenticate_with_agent(
     session: &mut Handle<SshHandler>,
@@ -195,22 +236,56 @@ async fn authenticate_with_agent(
     ssh_agent_sock_path: &str,
     timeout: &Duration,
 ) -> Result<(), String> {
-    if !ssh_agent_sock_path.is_empty() {
-        let agent = AgentClient::connect_named_pipe(ssh_agent_sock_path)
-            .await
-            .map_err(|e| format!("SSH agent at '{ssh_agent_sock_path}' unavailable: {e}"))?;
-        return authenticate_with_agent_inner(agent, session, username, timeout).await;
-    }
-    let pipe = std::env::var_os("SSH_AUTH_SOCK")
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| r"\\.\pipe\openssh-ssh-agent".into());
-    match AgentClient::connect_named_pipe(&pipe).await {
-        Ok(agent) => authenticate_with_agent_inner(agent, session, username, timeout).await,
-        Err(pipe_err) => {
-            let agent = AgentClient::connect_pageant().await.map_err(|pageant_err| {
-                format!("SSH agent unavailable (named pipe: {pipe_err}; Pageant: {pageant_err})")
-            })?;
+    const DEFAULT_WINDOWS_AGENT_PIPE: &str = r"\\.\pipe\openssh-ssh-agent";
+
+    let ssh_auth_sock = std::env::var_os("SSH_AUTH_SOCK");
+    match windows_agent_order(ssh_agent_sock_path, ssh_auth_sock.as_deref()) {
+        WindowsAgentOrder::ExplicitPipe => {
+            let agent = AgentClient::connect_named_pipe(ssh_agent_sock_path)
+                .await
+                .map_err(|e| format!("SSH agent at '{ssh_agent_sock_path}' unavailable: {e}"))?;
             authenticate_with_agent_inner(agent, session, username, timeout).await
+        },
+        WindowsAgentOrder::PageantThenOpenSsh => {
+            match try_pageant(session, username, timeout).await {
+                Ok(()) => Ok(()),
+                Err(pageant_err) => {
+                    log::debug!(
+                        "Windows Pageant auth failed ({pageant_err}); falling back to OpenSSH pipe"
+                    );
+                    try_named_pipe(
+                        OsStr::new(DEFAULT_WINDOWS_AGENT_PIPE),
+                        session,
+                        username,
+                        timeout,
+                    )
+                    .await
+                    .map_err(|pipe_err| {
+                        format!(
+                            "SSH agent failed (Pageant: {pageant_err}; OpenSSH pipe: {pipe_err})"
+                        )
+                    })
+                },
+            }
+        },
+        WindowsAgentOrder::OpenSshThenPageant => {
+            let pipe = ssh_auth_sock
+                .as_deref()
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| OsStr::new(DEFAULT_WINDOWS_AGENT_PIPE));
+            match try_named_pipe(pipe, session, username, timeout).await {
+                Ok(()) => Ok(()),
+                Err(pipe_err) => {
+                    log::debug!(
+                        "Windows OpenSSH pipe auth failed ({pipe_err}); falling back to Pageant"
+                    );
+                    try_pageant(session, username, timeout).await.map_err(|pageant_err| {
+                        format!(
+                            "SSH agent failed (OpenSSH pipe: {pipe_err}; Pageant: {pageant_err})"
+                        )
+                    })
+                },
+            }
         },
     }
 }
@@ -305,5 +380,26 @@ mod tests {
                 .unwrap_or_else(|e| panic!("failed to load comment len {len}: {e}"));
             assert_eq!(loaded.public_key().key_data(), original.public_key().key_data());
         }
+    }
+
+    #[test]
+    fn windows_agent_order_preserves_pageant_default_and_respects_overrides() {
+        assert_eq!(windows_agent_order("", None), WindowsAgentOrder::PageantThenOpenSsh);
+        assert_eq!(
+            windows_agent_order("", Some(OsStr::new(""))),
+            WindowsAgentOrder::PageantThenOpenSsh
+        );
+        assert_eq!(
+            windows_agent_order("", Some(OsStr::new(r"\\.\pipe\custom-agent"))),
+            WindowsAgentOrder::OpenSshThenPageant
+        );
+        assert_eq!(
+            windows_agent_order(r"\\.\pipe\1password", None),
+            WindowsAgentOrder::ExplicitPipe
+        );
+        assert_eq!(
+            windows_agent_order(r"\\.\pipe\1password", Some(OsStr::new(r"\\.\pipe\other"))),
+            WindowsAgentOrder::ExplicitPipe
+        );
     }
 }
