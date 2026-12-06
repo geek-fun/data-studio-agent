@@ -4,44 +4,33 @@
 //! correct) while TCP goes through this proxy into the SSH channel.
 
 use std::net::SocketAddr;
-#[cfg(test)]
-use std::sync::Arc;
+use std::time::Duration;
 
 use fast_socks5::server::Socks5ServerProtocol;
 use fast_socks5::util::target_addr::TargetAddr;
 use fast_socks5::{ReplyError, Socks5Command};
 use tokio::io::{AsyncRead, AsyncWrite};
-#[cfg(test)]
-use tokio::net::TcpListener;
+use tokio::time::timeout;
 
 use super::dial::OutboundFn;
-#[cfg(test)]
-use super::DuplexStream;
-
-/// Accepts SOCKS5 clients on `listener` and forwards each CONNECT through
-/// `outbound`. Rejects non-CONNECT commands (UDP ASSOCIATE / BIND).
-#[cfg(test)]
-async fn run_socks5_server(listener: TcpListener, outbound: OutboundFn) {
-    loop {
-        let (socket, _) = match listener.accept().await {
-            Ok(pair) => pair,
-            Err(_) => continue,
-        };
-        let outbound = Arc::clone(&outbound);
-        tokio::spawn(async move {
-            let _ = handle_socks5_conn(socket, &outbound).await;
-        });
-    }
-}
 
 /// Handles a single accepted connection using the SOCKS5 protocol.
 /// Exposed for the dual-protocol tunnel (first-byte dispatch).
-pub async fn handle_socks5_conn<S>(socket: S, outbound: &OutboundFn) -> Result<(), String>
+pub async fn handle_socks5_conn<S>(
+    socket: S,
+    outbound: &OutboundFn,
+    handshake_timeout: Duration,
+) -> Result<(), String>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let proto = Socks5ServerProtocol::accept_no_auth(socket).await.map_err(|e| e.to_string())?;
-    let (proto, cmd, target) = proto.read_command().await.map_err(|e| e.to_string())?;
+    let (proto, cmd, target) = timeout(handshake_timeout, async {
+        let proto =
+            Socks5ServerProtocol::accept_no_auth(socket).await.map_err(|e| e.to_string())?;
+        proto.read_command().await.map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|_| "SOCKS5 handshake timed out".to_string())??;
     if !matches!(cmd, Socks5Command::TCPConnect) {
         let _ = proto.reply_error(&ReplyError::CommandNotSupported).await;
         return Err("Unsupported SOCKS5 command".to_string());
@@ -67,39 +56,27 @@ where
         .map_err(|error| error.to_string())
 }
 
-/// Dual-protocol tunnel server: reads the first byte and dispatches to the
-/// SOCKS5 protocol (0x05) or HTTP CONNECT ('C'). One local port serves both
-/// — SOCKS5 for Mongo/ES drivers, HTTP CONNECT for drivers whose SDK only
-/// supports CONNECT proxies (AWS SDK for DynamoDB).
-#[cfg(test)]
-async fn run_dual_proxy_server(listener: TcpListener, outbound: OutboundFn) {
-    loop {
-        let (socket, _) = match listener.accept().await {
-            Ok(pair) => pair,
-            Err(_) => continue,
-        };
-        let outbound = Arc::clone(&outbound);
-        tokio::spawn(async move {
-            let mut socket = socket;
-            let mut first = [0u8; 1];
-            if tokio::io::AsyncReadExt::read(&mut socket, &mut first).await.unwrap_or(0) == 0 {
-                return;
-            }
-            let socket = super::dial::PrefixedStream { prefix: first.to_vec(), inner: socket };
-            if first[0] == 0x05 {
-                let _ = handle_socks5_conn(socket, &outbound).await;
-            } else if first[0] == b'C' {
-                let _ = super::http_connect::handle_http_connect_conn(socket, &outbound).await;
-            }
-        });
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::net::{
+        dial::{Dialer, Direct},
+        forward::{start_dynamic, DynamicProtocol, RunningTunnel},
+        DuplexStream, NetError,
+    };
+    use async_trait::async_trait;
+    use std::sync::Arc;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpStream;
+    use tokio::net::{TcpListener, TcpStream};
+
+    struct FnDialer(OutboundFn);
+
+    #[async_trait]
+    impl Dialer for FnDialer {
+        async fn dial(&self, host: &str, port: u16) -> Result<Box<dyn DuplexStream>, NetError> {
+            (self.0)(host, port).await.map_err(NetError::Connect)
+        }
+    }
 
     async fn echo_server() -> u16 {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -128,31 +105,17 @@ mod tests {
         port
     }
 
-    fn direct_outbound() -> OutboundFn {
-        Arc::new(|host: &str, port: u16| {
-            let host = host.to_string();
-            Box::pin(async move {
-                let stream =
-                    TcpStream::connect((host.as_str(), port)).await.map_err(|e| e.to_string())?;
-                Ok(Box::new(stream) as Box<dyn DuplexStream>)
-            })
-        })
-    }
-
-    async fn spawn_socks5(outbound: OutboundFn) -> u16 {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        tokio::spawn(run_socks5_server(listener, outbound));
-        port
+    async fn spawn_socks5(dialer: Arc<dyn Dialer>) -> RunningTunnel {
+        start_dynamic(dialer, ([127, 0, 0, 1], 0).into(), DynamicProtocol::Socks5).await.unwrap()
     }
 
     #[tokio::test]
     async fn socks5_connect_forwards_to_injected_outbound() {
         let echo_port = echo_server().await;
-        let socks_port = spawn_socks5(direct_outbound()).await;
+        let tunnel = spawn_socks5(Arc::new(Direct)).await;
 
         let mut client = fast_socks5::client::Socks5Stream::connect(
-            ("127.0.0.1", socks_port),
+            tunnel.listen,
             "127.0.0.1".to_string(),
             echo_port,
             fast_socks5::client::Config::default(),
@@ -168,8 +131,8 @@ mod tests {
 
     #[tokio::test]
     async fn socks5_rejects_udp_associate() {
-        let socks_port = spawn_socks5(direct_outbound()).await;
-        let mut tcp = TcpStream::connect(("127.0.0.1", socks_port)).await.unwrap();
+        let tunnel = spawn_socks5(Arc::new(Direct)).await;
+        let mut tcp = TcpStream::connect(tunnel.listen).await.unwrap();
         // no-auth greeting, then UDP ASSOCIATE (cmd=3)
         tcp.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
         let mut reply = [0u8; 2];
@@ -183,8 +146,8 @@ mod tests {
 
     #[tokio::test]
     async fn socks5_rejects_tcp_bind() {
-        let socks_port = spawn_socks5(direct_outbound()).await;
-        let mut tcp = TcpStream::connect(("127.0.0.1", socks_port)).await.unwrap();
+        let tunnel = spawn_socks5(Arc::new(Direct)).await;
+        let mut tcp = TcpStream::connect(tunnel.listen).await.unwrap();
         tcp.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
         let mut reply = [0u8; 2];
         tcp.read_exact(&mut reply).await.unwrap();
@@ -197,16 +160,14 @@ mod tests {
 
     #[tokio::test]
     async fn socks5_outbound_failure_replies_connection_refused() {
-        let failing: OutboundFn = std::sync::Arc::new(|_h: &str, _p: u16| {
-            Box::pin(async { Err("no route".to_string()) })
-        });
-        let socks_port = spawn_socks5(failing).await;
-        let mut tcp = TcpStream::connect(("127.0.0.1", socks_port)).await.unwrap();
+        let failing: OutboundFn =
+            Arc::new(|_h: &str, _p: u16| Box::pin(async { Err("no route".to_string()) }));
+        let tunnel = spawn_socks5(Arc::new(FnDialer(failing))).await;
+        let mut tcp = TcpStream::connect(tunnel.listen).await.unwrap();
         tcp.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
         let mut reply = [0u8; 2];
         tcp.read_exact(&mut reply).await.unwrap();
         assert_eq!(reply, [0x05, 0x00]);
-        // CONNECT to db.internal.corp:27017 — outbound will fail
         let domain = b"db.internal.corp";
         tcp.write_all(&[0x05, 0x01, 0x00, 0x03, domain.len() as u8]).await.unwrap();
         tcp.write_all(domain).await.unwrap();
@@ -222,35 +183,7 @@ mod tests {
 
     #[tokio::test]
     async fn dual_proxy_server_serves_both_protocols_on_one_port() {
-        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-
-        // echo server (accept loop) as the outbound target
-        let echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let echo_port = echo.local_addr().unwrap().port();
-        tokio::spawn(async move {
-            loop {
-                let (mut sock, _) = match echo.accept().await {
-                    Ok(pair) => pair,
-                    Err(_) => return,
-                };
-                tokio::spawn(async move {
-                    let mut b = vec![0u8; 64];
-                    loop {
-                        match sock.read(&mut b).await {
-                            Ok(0) | Err(_) => break,
-                            Ok(n) => {
-                                if sock.write_all(&b[..n]).await.is_err() {
-                                    break;
-                                }
-                            },
-                        }
-                    }
-                });
-            }
-        });
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
+        let echo_port = echo_server().await;
         let outbound: OutboundFn = Arc::new(move |_h: &str, _p: u16| {
             let target = ("127.0.0.1", echo_port);
             Box::pin(async move {
@@ -258,11 +191,17 @@ mod tests {
                 Ok(Box::new(stream) as Box<dyn DuplexStream>)
             })
         });
-        tokio::spawn(run_dual_proxy_server(listener, outbound));
+        // Exercise the production socket.peek dispatch path in forward::start_dynamic.
+        let tunnel = start_dynamic(
+            Arc::new(FnDialer(outbound)),
+            ([127, 0, 0, 1], 0).into(),
+            DynamicProtocol::Both,
+        )
+        .await
+        .unwrap();
 
-        // 1) SOCKS5 through the dual port
         let mut socks = fast_socks5::client::Socks5Stream::connect(
-            ("127.0.0.1", port),
+            tunnel.listen,
             "127.0.0.1".to_string(),
             echo_port,
             fast_socks5::client::Config::default(),
@@ -274,8 +213,7 @@ mod tests {
         socks.read_exact(&mut r5).await.unwrap();
         assert_eq!(&r5, b"s5", "SOCKS5 round-trip on dual port");
 
-        // 2) HTTP CONNECT through the same dual port
-        let mut c = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let mut c = TcpStream::connect(tunnel.listen).await.unwrap();
         c.write_all(b"CONNECT t:1 HTTP/1.1\r\nHost: t:1\r\n\r\n").await.unwrap();
         let mut resp = [0u8; 64];
         let n = c.read(&mut resp).await.unwrap();
@@ -304,24 +242,34 @@ mod tests {
                 })
             })
         };
-        let socks_port = spawn_socks5(outbound).await;
+        let tunnel = spawn_socks5(Arc::new(FnDialer(outbound))).await;
 
-        let mut tcp = TcpStream::connect(("127.0.0.1", socks_port)).await.unwrap();
+        let mut tcp = TcpStream::connect(tunnel.listen).await.unwrap();
         tcp.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
         let mut reply = [0u8; 2];
         tcp.read_exact(&mut reply).await.unwrap();
-        // domain-type CONNECT to db.internal.corp:27017
         let domain = b"db.internal.corp";
         tcp.write_all(&[0x05, 0x01, 0x00, 0x03, domain.len() as u8]).await.unwrap();
         tcp.write_all(domain).await.unwrap();
         tcp.write_all(&[0x69, 0x41]).await.unwrap(); // 27017
 
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let mut status = [0u8; 2];
+        tcp.read_exact(&mut status).await.unwrap();
         let received = seen.lock().unwrap();
         assert_eq!(
             received.as_slice(),
             &["db.internal.corp".to_string()],
             "domain passed through verbatim"
         );
+    }
+
+    #[tokio::test]
+    async fn socks5_handshake_times_out_when_client_stalls() {
+        let outbound: OutboundFn =
+            Arc::new(|_, _| Box::pin(async { Err("should not dial".to_string()) }));
+        let (_stalled_client, server) = tokio::io::duplex(64);
+        let err =
+            handle_socks5_conn(server, &outbound, Duration::from_millis(40)).await.unwrap_err();
+        assert!(err.contains("timed out"));
     }
 }

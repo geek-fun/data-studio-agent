@@ -113,19 +113,20 @@ fn matches_host(alias: &str, patterns: &str) -> bool {
 }
 
 fn wildcard_match(value: &str, pattern: &str) -> bool {
+    let value: Vec<char> = value.chars().collect();
     let mut positions = vec![true];
     positions.resize(value.len() + 1, false);
-    for pattern in pattern.bytes() {
+    for pattern in pattern.chars() {
         let mut previous = positions[0];
-        positions[0] &= pattern == b'*';
-        for (byte, position) in value.bytes().zip(positions.iter_mut().skip(1)) {
+        positions[0] &= pattern == '*';
+        for (&ch, position) in value.iter().zip(positions.iter_mut().skip(1)) {
             let zero = *position;
             *position = match pattern {
-                b'*' => *position || previous,
-                b'?' => previous,
-                literal => previous && literal.eq_ignore_ascii_case(&byte),
+                '*' => *position || previous,
+                '?' => previous,
+                literal => previous && literal.eq_ignore_ascii_case(&ch),
             };
-            previous = if pattern == b'*' { *position } else { zero };
+            previous = if pattern == '*' { *position } else { zero };
         }
     }
     positions[value.len()]
@@ -195,5 +196,7 @@ Host *
         assert!(wildcard_match("db-abc", "db-*c"));
         assert!(wildcard_match("db-abc", "*?*c"));
         assert!(!wildcard_match("db-abc", "db-*d"));
+        assert!(wildcard_match("主-a", "?-a"));
+        assert!(!wildcard_match("主机-a", "?-a"));
     }
 }

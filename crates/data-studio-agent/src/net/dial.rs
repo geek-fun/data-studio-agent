@@ -62,7 +62,10 @@ use tokio::{
     time::timeout,
 };
 
-use super::{http_client::connect_via_http_proxy, DuplexStream, NetError};
+use super::{
+    http_client::{connect_via_http_proxy, connect_via_http_proxy_with_auth},
+    DuplexStream, NetError,
+};
 
 pub(crate) type OutboundFn = Arc<
     dyn Fn(&str, u16) -> Pin<Box<dyn Future<Output = Result<Box<dyn DuplexStream>, String>> + Send>>
@@ -100,6 +103,31 @@ impl Dialer for HttpConnectClient {
             .await
             .map_err(|_| NetError::Connect("HTTP CONNECT negotiation timed out".into()))?
             .map_err(NetError::Connect)
+    }
+}
+
+pub(crate) struct AuthorizedHttpConnectClient {
+    pub url: String,
+    pub basic_auth: Option<zeroize::Zeroizing<String>>,
+    pub timeout: Duration,
+}
+
+#[async_trait]
+impl Dialer for AuthorizedHttpConnectClient {
+    async fn dial(&self, host: &str, port: u16) -> Result<Box<dyn DuplexStream>, NetError> {
+        timeout(
+            self.timeout,
+            connect_via_http_proxy_with_auth(
+                &self.url,
+                self.basic_auth.as_deref().map(String::as_str),
+                host,
+                port,
+                self.timeout,
+            ),
+        )
+        .await
+        .map_err(|_| NetError::Connect("HTTP CONNECT negotiation timed out".into()))?
+        .map_err(NetError::Connect)
     }
 }
 

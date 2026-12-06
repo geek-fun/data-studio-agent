@@ -3,7 +3,6 @@
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
-use base64::Engine;
 use russh::{
     client::Handle,
     keys::{
@@ -193,14 +192,27 @@ async fn authenticate_with_agent(
 async fn authenticate_with_agent(
     session: &mut Handle<SshHandler>,
     username: &str,
-    _ssh_agent_sock_path: &str,
+    ssh_agent_sock_path: &str,
     timeout: &Duration,
 ) -> Result<(), String> {
-    let agent = AgentClient::connect_pageant()
-        .await
-        .map_err(|e| format!("SSH agent (Pageant) unavailable: {e}"))?;
-
-    authenticate_with_agent_inner(agent, session, username, timeout).await
+    if !ssh_agent_sock_path.is_empty() {
+        let agent = AgentClient::connect_named_pipe(ssh_agent_sock_path)
+            .await
+            .map_err(|e| format!("SSH agent at '{ssh_agent_sock_path}' unavailable: {e}"))?;
+        return authenticate_with_agent_inner(agent, session, username, timeout).await;
+    }
+    let pipe = std::env::var_os("SSH_AUTH_SOCK")
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| r"\\.\pipe\openssh-ssh-agent".into());
+    match AgentClient::connect_named_pipe(&pipe).await {
+        Ok(agent) => authenticate_with_agent_inner(agent, session, username, timeout).await,
+        Err(pipe_err) => {
+            let agent = AgentClient::connect_pageant().await.map_err(|pageant_err| {
+                format!("SSH agent unavailable (named pipe: {pipe_err}; Pageant: {pageant_err})")
+            })?;
+            authenticate_with_agent_inner(agent, session, username, timeout).await
+        },
+    }
 }
 
 // ── Private key loading ──
@@ -212,133 +224,86 @@ fn load_ssh_private_key(
     let secret = Zeroizing::new(
         std::fs::read_to_string(path).map_err(|e| format!("Cannot read SSH key file: {e}"))?,
     );
-
-    match russh::keys::decode_secret_key(&secret, passphrase) {
-        Ok(key) => Ok(key),
-        Err(err) if err.to_string().contains("character encoding invalid") => {
-            let sanitized = Zeroizing::new(sanitize_openssh_key_comment(&secret)?);
-            russh::keys::decode_secret_key(&sanitized, passphrase)
-                .map_err(|e| format!("SSH key decode failed (after comment sanitization): {}", e))
-        },
-        Err(err) => Err(format!("SSH key decode failed: {}", err)),
-    }
+    // ssh-key 0.7 (russh 0.65) stores OpenSSH comments as raw bytes, so non-UTF-8
+    // comments decode directly without rewriting the private key blob.
+    russh::keys::decode_secret_key(&secret, passphrase)
+        .map_err(|e| format!("SSH key decode failed: {e}"))
 }
 
-// ── OpenSSH private key comment sanitization ──
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::Engine;
+    use russh::keys::{key::safe_rng, Algorithm, PrivateKey};
 
-fn sanitize_openssh_key_comment(secret: &str) -> Result<String, String> {
-    const OPENSSH_BEGIN: &str = "-----BEGIN OPENSSH PRIVATE KEY-----";
-    const OPENSSH_END: &str = "-----END OPENSSH PRIVATE KEY-----";
-
-    if !secret.contains(OPENSSH_BEGIN) {
-        return Err("Key is not an OpenSSH format private key".to_string());
+    fn read_u32(bytes: &[u8], pos: &mut usize) -> u32 {
+        let value = u32::from_be_bytes(bytes[*pos..*pos + 4].try_into().unwrap());
+        *pos += 4;
+        value
     }
 
-    let body: String = secret.lines().filter(|line| !line.starts_with("-----")).collect();
-
-    let mut bytes = base64::engine::general_purpose::STANDARD
-        .decode(body.as_bytes())
-        .map_err(|e| format!("Base64 decode failed: {}", e))?;
-
-    strip_openssh_comment(&mut bytes)?;
-
-    let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
-    Ok(format!("{}\n{}\n{}\n", OPENSSH_BEGIN, encoded, OPENSSH_END))
-}
-
-fn strip_openssh_comment(bytes: &mut Vec<u8>) -> Result<(), String> {
-    const AUTH_MAGIC: &[u8] = b"openssh-key-v1\0";
-
-    if !bytes.starts_with(AUTH_MAGIC) {
-        return Err("Invalid OpenSSH key header".to_string());
+    fn read_ssh_string<'a>(bytes: &'a [u8], pos: &mut usize) -> &'a [u8] {
+        let len = read_u32(bytes, pos) as usize;
+        let value = &bytes[*pos..*pos + len];
+        *pos += len;
+        value
     }
 
-    let mut pos = AUTH_MAGIC.len();
+    fn replace_ed25519_comment(pem: &str, raw_comment: &[u8]) -> String {
+        let body: String = pem
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with("-----"))
+            .collect();
+        let mut bytes = base64::engine::general_purpose::STANDARD.decode(body.as_bytes()).unwrap();
+        let mut pos = b"openssh-key-v1\0".len();
+        for _ in 0..3 {
+            read_ssh_string(&bytes, &mut pos);
+        }
+        assert_eq!(read_u32(&bytes, &mut pos), 1);
+        read_ssh_string(&bytes, &mut pos);
+        let blob_len_pos = pos;
+        let blob = read_ssh_string(&bytes, &mut pos);
 
-    let cipher_name = read_ssh_string(bytes, &mut pos)?;
-    if cipher_name != b"none" {
-        return Err("Cannot sanitize encrypted OpenSSH keys".to_string());
-    }
-
-    let _kdf_name = read_ssh_string(bytes, &mut pos)?;
-    let _kdf_options = read_ssh_string(bytes, &mut pos)?;
-    let key_count = read_u32(bytes, &mut pos)?;
-
-    if key_count == 0 {
-        return Err("No private keys found in OpenSSH key file".to_string());
-    }
-
-    for _ in 0..key_count {
-        let _public_key = read_ssh_string(bytes, &mut pos)?;
-        let private_blob = read_ssh_string(bytes, &mut pos)?;
-        let patched = zero_out_comment_in_blob(private_blob)?;
-
-        let blob_start = pos - private_blob.len() - 4;
-        let blob_len_pos = blob_start;
-        let patched_len = patched.len();
+        let mut bpos = 8; // checkint1 + checkint2
+        assert_eq!(read_ssh_string(blob, &mut bpos), b"ssh-ed25519");
+        read_ssh_string(blob, &mut bpos); // public key
+        read_ssh_string(blob, &mut bpos); // private key
+        let mut patched = blob[..bpos].to_vec();
+        patched.extend_from_slice(&(raw_comment.len() as u32).to_be_bytes());
+        patched.extend_from_slice(raw_comment);
+        let rem = patched.len() % 8;
+        if rem != 0 {
+            for b in 1..=((8 - rem) as u8) {
+                patched.push(b);
+            }
+        }
         bytes.splice(
             blob_len_pos..pos,
-            (patched_len as u32).to_be_bytes().into_iter().chain(patched),
+            (patched.len() as u32).to_be_bytes().into_iter().chain(patched),
         );
-        pos = blob_len_pos + 4 + patched_len;
+        format!(
+            "-----BEGIN OPENSSH PRIVATE KEY-----\n{}\n-----END OPENSSH PRIVATE KEY-----\n",
+            base64::engine::general_purpose::STANDARD.encode(bytes)
+        )
     }
 
-    Ok(())
-}
+    #[test]
+    fn loads_openssh_key_with_non_utf8_comment_padded_and_unpadded() {
+        let original = PrivateKey::random(&mut safe_rng(), Algorithm::Ed25519).unwrap();
+        let pem = original.to_openssh(russh::keys::ssh_key::LineEnding::LF).unwrap();
+        let dir = tempfile::tempdir().unwrap();
 
-fn zero_out_comment_in_blob(blob: &[u8]) -> Result<Vec<u8>, String> {
-    let unpadded_end = blob
-        .len()
-        .checked_sub(find_padding_len(blob)?)
-        .ok_or_else(|| "Invalid padding in private key blob".to_string())?;
-
-    let comment_pos = find_comment_position(&blob[..unpadded_end])
-        .ok_or_else(|| "Could not locate comment field in private key".to_string())?;
-
-    let mut patched = blob.to_vec();
-    patched[comment_pos..comment_pos + 4].copy_from_slice(&0u32.to_be_bytes());
-    Ok(patched)
-}
-
-fn find_comment_position(bytes: &[u8]) -> Option<usize> {
-    for pos in (8..bytes.len().saturating_sub(3)).rev() {
-        let len_bytes = bytes.get(pos..pos + 4)?;
-        let len = u32::from_be_bytes(len_bytes.try_into().ok()?) as usize;
-        if pos.checked_add(4)?.checked_add(len)? == bytes.len() {
-            return Some(pos);
+        // Cover every 8-byte block remainder (including zero-length padding).
+        for len in 1..=10 {
+            let mut comment = vec![b'a'; len - 1];
+            comment.push(0xff);
+            let bad_pem = replace_ed25519_comment(&pem, &comment);
+            let path = dir.path().join(format!("id_ed25519_{len}"));
+            std::fs::write(&path, &bad_pem).unwrap();
+            let loaded = load_ssh_private_key(&path, None)
+                .unwrap_or_else(|e| panic!("failed to load comment len {len}: {e}"));
+            assert_eq!(loaded.public_key().key_data(), original.public_key().key_data());
         }
     }
-    None
-}
-
-fn find_padding_len(bytes: &[u8]) -> Result<usize, String> {
-    for len in (1..=16).rev() {
-        if bytes.len() >= len
-            && bytes[bytes.len() - len..].iter().enumerate().all(|(i, &b)| b == (i + 1) as u8)
-        {
-            return Ok(len);
-        }
-    }
-    Err("Invalid private key padding".to_string())
-}
-
-fn read_ssh_string<'a>(bytes: &'a [u8], pos: &mut usize) -> Result<&'a [u8], String> {
-    let len = read_u32(bytes, pos)? as usize;
-    let end = pos.checked_add(len).ok_or_else(|| "Invalid SSH string length".to_string())?;
-    if end > bytes.len() {
-        return Err("SSH string exceeds buffer".to_string());
-    }
-    let value = &bytes[*pos..end];
-    *pos = end;
-    Ok(value)
-}
-
-fn read_u32(bytes: &[u8], pos: &mut usize) -> Result<u32, String> {
-    let end = pos.checked_add(4).ok_or_else(|| "Unexpected end of SSH key data".to_string())?;
-    if end > bytes.len() {
-        return Err("Key data truncated".to_string());
-    }
-    let value = u32::from_be_bytes(bytes[*pos..end].try_into().unwrap());
-    *pos = end;
-    Ok(value)
 }

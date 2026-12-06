@@ -43,12 +43,16 @@ pub struct Endpoint {
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
-pub struct AuthScope(u64);
+pub struct AuthScope(Option<u64>);
 
 impl AuthScope {
     pub fn from_config(config: impl Hash) -> Self {
         static HASHER: LazyLock<RandomState> = LazyLock::new(RandomState::new);
-        Self(HASHER.hash_one(config))
+        Self(Some(HASHER.hash_one(config)))
+    }
+
+    pub fn is_scoped(self) -> bool {
+        self.0.is_some()
     }
 }
 
@@ -86,6 +90,14 @@ pub enum Hop {
 pub struct Route {
     pub proxy: Option<ProxyHop>,
     pub hops: Vec<Endpoint>,
+}
+
+impl Route {
+    /// Returns true only when every SSH hop has an explicit `AuthScope`.
+    /// Unscoped routes are never shared across callers in `SessionPool` / `TunnelPool`.
+    pub fn is_scoped(&self) -> bool {
+        !self.hops.is_empty() && self.hops.iter().all(|hop| hop.auth_scope.is_scoped())
+    }
 }
 
 #[derive(Clone, Copy)]

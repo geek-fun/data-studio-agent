@@ -15,6 +15,12 @@ Replace `<full-commit-sha>` with a revision containing the host hooks documented
 data-studio-agent = { git = "https://github.com/geek-fun/data-studio-agent.git", rev = "<full-commit-sha>", default-features = false }
 ```
 
+Enable the optional `net` feature for shared SSH routing and port forwarding:
+
+```toml
+data-studio-agent = { git = "https://github.com/geek-fun/data-studio-agent.git", tag = "v0.3.0", features = ["net"] }
+```
+
 ## Project structure
 
 ```
@@ -36,6 +42,7 @@ crates/data-studio-agent/
     ├── loop_runner_support.rs
     ├── capabilities/       # CapabilityRegistry
     ├── common/             # HTTP client, formatting
+    ├── net/                # #[cfg(feature = "net")] SSH routing, forwarding, pooling
     └── storage/            # #[cfg(feature = "sqlite-storage")]
         ├── mod.rs
         ├── db.rs           # AgentDb, schema migration
@@ -275,8 +282,11 @@ forward local or remote TCP ports, or expose a local SOCKS5 and HTTP CONNECT
 listener. Intermediate SSH hops use channels within the preceding connection.
 
 Use `SshChain` for a terminal or a single authenticated SSH route. Use
-`TunnelPool` for managed local forwards that share routes, keep their listener
-port through reconnects, and release the listener when the final owner leaves.
+`TunnelPool` for managed local forwards that require at least one SSH hop, share
+routes when every endpoint supplies an explicit `AuthScope::from_config(...)`,
+keep their listener port through reconnects, and release the listener when the
+final owner leaves. Note that `forward::start_remote` disconnects the SSH handle
+if a `tcpip-forward` request goes unanswered past its 10-second timeout.
 The application supplies its own `AuthProvider` and `HostKeyVerifier`. The
 built-in `KnownHosts` verifier pins keys to an application-owned OpenSSH
 `known_hosts` file and supports clearing a pin before reconnecting.

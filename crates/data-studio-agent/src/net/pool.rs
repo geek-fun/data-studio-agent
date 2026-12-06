@@ -8,9 +8,9 @@ use std::{
 
 use async_trait::async_trait;
 use tokio::{
-    sync::{watch, OnceCell},
+    sync::{watch, Notify, OnceCell},
     task::JoinHandle,
-    time::{interval, sleep, MissedTickBehavior},
+    time::{interval_at, sleep, Instant, MissedTickBehavior},
 };
 
 use super::{
@@ -47,6 +47,11 @@ impl Drop for Session {
     }
 }
 
+fn disconnect_signal(notify: &Arc<Notify>) -> super::ssh::OnDisconnect {
+    let notify = Arc::clone(notify);
+    Arc::new(move || notify.notify_one())
+}
+
 impl SessionPool {
     async fn session(
         &self,
@@ -54,7 +59,7 @@ impl SessionPool {
         verifier: Arc<dyn HostKeyVerifier>,
         auth: Arc<dyn AuthProvider>,
     ) -> Result<Arc<SessionSlot>, NetError> {
-        let slot = {
+        let slot = if route.is_scoped() {
             let mut routes = self.routes.lock().unwrap();
             routes.retain(|_, weak| weak.strong_count() > 0);
             let existing = routes
@@ -66,11 +71,20 @@ impl SessionPool {
                 routes.insert(route.clone(), Arc::downgrade(&slot));
                 slot
             })
+        } else {
+            Arc::new(OnceCell::new())
         };
         slot.get_or_try_init(|| async {
-            let chain = SshChain::connect(&route, verifier.clone(), auth.as_ref(), None).await?;
+            let disconnected = Arc::new(Notify::new());
+            let chain = SshChain::connect(
+                &route,
+                verifier.clone(),
+                auth.as_ref(),
+                Some(disconnect_signal(&disconnected)),
+            )
+            .await?;
             let (sender, current) = watch::channel(Some(Arc::new(chain)));
-            let task = tokio::spawn(maintain(route, verifier, auth, sender));
+            let task = tokio::spawn(maintain(route, verifier, auth, sender, disconnected));
             Ok(Session { current, task })
         })
         .await?;
@@ -98,12 +112,22 @@ async fn maintain(
     verifier: Arc<dyn HostKeyVerifier>,
     auth: Arc<dyn AuthProvider>,
     current: watch::Sender<Option<Arc<SshChain>>>,
+    mut disconnected: Arc<Notify>,
 ) {
-    let keepalive = route.hops.last().expect("authenticated route").keepalive;
-    let mut ticker = interval(keepalive.max(Duration::from_secs(5)));
+    let keepalive = route
+        .hops
+        .iter()
+        .map(|hop| hop.keepalive)
+        .min()
+        .unwrap_or(Duration::from_secs(30))
+        .max(Duration::from_secs(5));
+    let mut ticker = interval_at(Instant::now() + keepalive, keepalive);
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
-        ticker.tick().await;
+        tokio::select! {
+            _ = ticker.tick() => {},
+            _ = disconnected.notified() => {},
+        }
         let chain = current.borrow().clone().expect("connected SSH route");
         if chain.healthy(PING_TIMEOUT).await {
             continue;
@@ -113,8 +137,17 @@ async fn maintain(
         let mut delay = INITIAL_DELAY;
         for _ in 0..MAX_RECONNECT_ATTEMPTS {
             sleep(delay).await;
-            match SshChain::connect(&route, verifier.clone(), auth.as_ref(), None).await {
+            let next_disconnect = Arc::new(Notify::new());
+            match SshChain::connect(
+                &route,
+                verifier.clone(),
+                auth.as_ref(),
+                Some(disconnect_signal(&next_disconnect)),
+            )
+            .await
+            {
                 Ok(chain) => {
+                    disconnected = next_disconnect;
                     current.send_replace(Some(Arc::new(chain)));
                     ticker.reset();
                     break;
@@ -148,8 +181,29 @@ impl Tunnel {
 
 #[derive(Default)]
 struct Tunnels {
+    next_generation: u64,
+    pending: HashMap<String, u64>,
     routes: HashMap<RouteFingerprint, Weak<TunnelSlot>>,
     owners: HashMap<String, Arc<TunnelSlot>>,
+}
+
+struct PendingGuard<'a> {
+    state: &'a Mutex<Tunnels>,
+    owner: String,
+    generation: u64,
+    committed: bool,
+}
+
+impl Drop for PendingGuard<'_> {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        let mut state = self.state.lock().unwrap();
+        if state.pending.get(&self.owner) == Some(&self.generation) {
+            state.pending.remove(&self.owner);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -172,22 +226,35 @@ impl TunnelPool {
         verifier: Arc<dyn HostKeyVerifier>,
         auth: Arc<dyn AuthProvider>,
     ) -> Result<u16, NetError> {
+        let shared = route.is_scoped();
         let key = RouteFingerprint::new(route.clone(), target, forward.clone());
-        let slot = {
+        let (slot, generation) = {
             let mut state = self.state.lock().unwrap();
-            state.routes.retain(|_, weak| weak.strong_count() > 0);
-            let existing = state
-                .routes
-                .get(&key)
-                .and_then(Weak::upgrade)
-                .filter(|slot| slot.get().is_none_or(Tunnel::alive));
-            let slot = existing.unwrap_or_else(|| {
-                let slot = Arc::new(OnceCell::new());
-                state.routes.insert(key, Arc::downgrade(&slot));
-                slot
-            });
-            state.owners.insert(owner.to_owned(), Arc::clone(&slot));
-            slot
+            state.next_generation = state.next_generation.wrapping_add(1);
+            let generation = state.next_generation;
+            state.pending.insert(owner.to_owned(), generation);
+            let slot = if shared {
+                state.routes.retain(|_, weak| weak.strong_count() > 0);
+                let existing = state
+                    .routes
+                    .get(&key)
+                    .and_then(Weak::upgrade)
+                    .filter(|slot| slot.get().is_none_or(Tunnel::alive));
+                existing.unwrap_or_else(|| {
+                    let slot = Arc::new(OnceCell::new());
+                    state.routes.insert(key, Arc::downgrade(&slot));
+                    slot
+                })
+            } else {
+                Arc::new(OnceCell::new())
+            };
+            (slot, generation)
+        };
+        let mut guard = PendingGuard {
+            state: &self.state,
+            owner: owner.to_owned(),
+            generation,
+            committed: false,
         };
 
         let entry = slot
@@ -210,16 +277,14 @@ impl TunnelPool {
                 Ok(Tunnel { forward, session })
             })
             .await?;
-        if !self
-            .state
-            .lock()
-            .unwrap()
-            .owners
-            .get(owner)
-            .is_some_and(|active| Arc::ptr_eq(active, &slot))
-        {
+
+        let mut state = self.state.lock().unwrap();
+        if state.pending.get(owner) != Some(&generation) {
             return Err(NetError::Forward("SSH tunnel start was superseded".into()));
         }
+        state.pending.remove(owner);
+        state.owners.insert(owner.to_owned(), Arc::clone(&slot));
+        guard.committed = true;
         Ok(entry.forward.listen.port())
     }
 
@@ -235,12 +300,16 @@ impl TunnelPool {
     }
 
     pub fn release(&self, owner: &str) {
-        self.state.lock().unwrap().owners.remove(owner);
+        let mut state = self.state.lock().unwrap();
+        state.pending.remove(owner);
+        state.owners.remove(owner);
     }
 
     /// Commit a provisional connection and release the destination's previous lease.
     pub fn transfer_owner(&self, provisional: &str, owner: &str) {
         let mut state = self.state.lock().unwrap();
+        state.pending.remove(provisional);
+        state.pending.remove(owner);
         let next = state.owners.remove(provisional);
         if let Some(next) = next {
             state.owners.insert(owner.to_owned(), next);
@@ -250,6 +319,8 @@ impl TunnelPool {
     }
 
     pub fn clear(&self) {
-        self.state.lock().unwrap().owners.clear();
+        let mut state = self.state.lock().unwrap();
+        state.pending.clear();
+        state.owners.clear();
     }
 }

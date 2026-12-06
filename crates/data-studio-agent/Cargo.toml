@@ -1,6 +1,6 @@
 [package]
 name = "data-studio-agent"
-version = "0.2.4"
+version = "0.3.0"
 edition = "2021"
 description = "Shared AI agent framework for database studio apps — LLM provider adapters, ReAct agent loop, context compaction, tool calling"
 license = "Apache-2.0"
@@ -41,7 +41,7 @@ net = [
     "dep:base64", "dep:fast-socks5", "dep:http", "dep:httparse", "dep:hyper-util",
     "dep:log", "dep:percent-encoding", "dep:russh", "dep:system-configuration",
     "dep:tempfile", "dep:url", "dep:zeroize", "tokio/io-util", "tokio/macros",
-    "tokio/net", "tokio/rt-multi-thread",
+    "tokio/net",
 ]
 default = ["sqlite-storage"]
 sqlite-storage = ["rusqlite"]

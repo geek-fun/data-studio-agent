@@ -6,7 +6,7 @@ use data_studio_agent::net::{
     forward::{DynamicProtocol, ForwardSpec},
     known_hosts::{HostKeyVerifier, KnownHosts},
     pool::TunnelPool,
-    route::{Endpoint, HostPort, ProxyHop, Route},
+    route::{AuthScope, Endpoint, HostPort, ProxyHop, Route},
     russh,
     ssh::SshChain,
 };
@@ -326,7 +326,9 @@ async fn pool_reuses_concurrent_connections_reconnects_and_releases_last_owner()
         let dir = tempfile::tempdir().unwrap();
         let trust = Arc::new(KnownHosts::new(dir.path().join("known_hosts")));
         let auth = auth(&["password"]);
-        let route = Route { proxy: None, hops: vec![endpoint(addr.port())] };
+        let mut ep = endpoint(addr.port());
+        ep.auth_scope = AuthScope::from_config("password");
+        let route = Route { proxy: None, hops: vec![ep] };
         let forward =
             ForwardSpec::Local { listen: ([127, 0, 0, 1], 0).into(), target: target.clone() };
         let pool = TunnelPool::new();
@@ -372,6 +374,104 @@ async fn pool_reuses_concurrent_connections_reconnects_and_releases_last_owner()
         tokio::task::yield_now().await;
         assert!(TcpStream::connect(listener).await.is_err());
         restarted.abort();
+        echo_task.abort();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn unscoped_routes_do_not_share_sessions_and_failed_start_preserves_existing_owner() {
+    timeout(Duration::from_secs(15), async {
+        let listener = listen().await;
+        let port = listener.local_addr().unwrap().port();
+        let (_, server_task, _) = server(listener, "secret", key()).await;
+        let (target, echo_task) = echo().await;
+        let dir = tempfile::tempdir().unwrap();
+        let trust = Arc::new(KnownHosts::new(dir.path().join("known_hosts")));
+        let route = Route { proxy: None, hops: vec![endpoint(port)] };
+        let forward =
+            ForwardSpec::Local { listen: ([127, 0, 0, 1], 0).into(), target: target.clone() };
+        let pool = TunnelPool::new();
+
+        let owner_port = pool
+            .start(
+                "owner-a",
+                route.clone(),
+                target.clone(),
+                forward.clone(),
+                trust.clone(),
+                auth(&["secret"]),
+            )
+            .await
+            .unwrap();
+
+        // A second caller with AuthScope::default() and wrong credentials must not reuse owner-a's session.
+        assert!(pool
+            .start(
+                "owner-b",
+                route.clone(),
+                target.clone(),
+                forward.clone(),
+                trust.clone(),
+                auth(&["wrong"])
+            )
+            .await
+            .is_err());
+        assert_eq!(pool.local_port("owner-b"), None);
+
+        // A failed re-start for owner-a must leave its existing active tunnel intact.
+        assert!(pool
+            .start("owner-a", route, target, forward, trust, auth(&["wrong"]))
+            .await
+            .is_err());
+        assert_eq!(pool.local_port("owner-a"), Some(owner_port));
+        exchange(&mut TcpStream::connect(("127.0.0.1", owner_port)).await.unwrap(), b"still-live")
+            .await;
+
+        pool.clear();
+        server_task.abort();
+        echo_task.abort();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn duplicate_fixed_remote_forward_is_rejected_without_breaking_active_listener() {
+    timeout(Duration::from_secs(15), async {
+        let listener = listen().await;
+        let port = listener.local_addr().unwrap().port();
+        let (_, server_task, _) = server(listener, "password", key()).await;
+        let (target, echo_task) = echo().await;
+        let dir = tempfile::tempdir().unwrap();
+        let trust = Arc::new(KnownHosts::new(dir.path().join("known_hosts")));
+        let route = Route { proxy: None, hops: vec![endpoint(port)] };
+        let chain =
+            SshChain::connect(&route, trust, auth(&["password"]).as_ref(), None).await.unwrap();
+
+        let mut first = chain
+            .forward(ForwardSpec::Remote {
+                remote_listen: HostPort::new("127.0.0.1", 0),
+                local_target: target.clone(),
+            })
+            .await
+            .unwrap();
+
+        let duplicate = chain
+            .forward(ForwardSpec::Remote {
+                remote_listen: HostPort::new("127.0.0.1", first.listen.port()),
+                local_target: target,
+            })
+            .await
+            .err()
+            .expect("duplicate remote port must fail");
+        assert!(duplicate.to_string().contains("FORWARD_PORT_IN_USE"));
+
+        exchange(&mut TcpStream::connect(first.listen).await.unwrap(), b"ok").await;
+        first.stop().await.unwrap();
+        chain.disconnect().await;
+        server_task.abort();
         echo_task.abort();
     })
     .await
