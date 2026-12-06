@@ -49,7 +49,7 @@ crates/data-studio-agent/
         └── session_store.rs
 ```
 
-Related docs: [architecture](../../docs/architecture.md) · [integration](../../docs/integration.md)
+Related docs: [architecture](../../docs/architecture.md) · [tunnel-architecture](../../docs/tunnel-architecture.md) · [integration](../../docs/integration.md)
 
 ## Design
 
