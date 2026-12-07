@@ -70,10 +70,10 @@ describe('BackendRegistry', () => {
       expect(s.toolCount).toBe(0);
     }
     expect(snap.statuses[0].hint).toBe(
-      `DocKit is not running or its port file is missing. ${launchHint('dockit')} and enable MCP Bridge auto-start, or set DOCKIT_MCP_PORT. Its tray icon shows the MCP Bridge status.`,
+      `DocKit is not running or its discovery files are missing or invalid. ${launchHint('dockit')} and enable MCP Bridge auto-start, or set DOCKIT_MCP_PORT. Its tray icon shows the MCP Bridge status.`,
     );
     expect(snap.statuses[2].hint).toBe(
-      `AnyTerm is not running or its port file is missing. ${launchHint('anyterm')} and enable local MCP clients under Agents → Client access, or set ANYTERM_MCP_PORT.`,
+      `AnyTerm is not running or its discovery files are missing or invalid. ${launchHint('anyterm')} and enable local MCP clients under Agents → Client access, or set ANYTERM_MCP_PORT.`,
     );
   });
 
@@ -94,14 +94,14 @@ describe('BackendRegistry', () => {
     expect(sqlkit?.status).toBe('unavailable');
     expect(sqlkit?.port).toBe(9121);
     expect(sqlkit?.hint).toBe(
-      `Port file points to 9121 but no bridge is responding. ${launchHint('sqlkit')}. Once the bridge is running, its tools appear automatically. Its tray icon shows the MCP Bridge status.`,
+      `Discovery reports port 9121, but no bridge is responding. ${launchHint('sqlkit')}. Once the bridge is running, its tools appear automatically. Its tray icon shows the MCP Bridge status.`,
     );
 
     const anyterm = registry.snapshot().statuses.find(s => s.name === 'anyterm');
     expect(anyterm?.status).toBe('unavailable');
     expect(anyterm?.port).toBe(9122);
     expect(anyterm?.hint).toBe(
-      `Port file points to 9122 but no bridge is responding. ${launchHint('anyterm')}. Once the bridge is running, its tools appear automatically. ${ANYTERM_ACCESS_HINT}`,
+      `Discovery reports port 9122, but no bridge is responding. ${launchHint('anyterm')}. Once the bridge is running, its tools appear automatically. ${ANYTERM_ACCESS_HINT}`,
     );
   });
 
@@ -296,7 +296,7 @@ describe('BackendRegistry', () => {
     const second = registry.refresh();
     releaseProbe();
 
-    const [firstResult, secondResult] = await Promise.all([first, second]);
+    const [, secondResult] = await Promise.all([first, second]);
     expect(probeCalls).toBe(1);
     expect(secondResult).toBe(false);
   });

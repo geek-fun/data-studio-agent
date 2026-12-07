@@ -96,6 +96,39 @@ describe('discoverBackends', () => {
     ]);
   });
 
+  it('uses the port and token from the same discovery record', async () => {
+    const dir = appDataDir('club.geekfun.dockit');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'mcp-port'), '9120');
+    fs.writeFileSync(path.join(dir, 'mcp-token'), 'a'.repeat(64));
+    const token = 'b'.repeat(64);
+    fs.writeFileSync(path.join(dir, 'mcp-discovery.json'), JSON.stringify({ port: 9440, token }));
+    const { discoverBackends } = await getDiscovery();
+    expect(discoverBackends()).toEqual([
+      { name: 'dockit', baseUrl: 'http://127.0.0.1:9440', port: 9440, accessToken: token },
+    ]);
+
+    process.env.DOCKIT_MCP_PORT = '9120';
+    expect(discoverBackends()).toEqual([
+      {
+        name: 'dockit',
+        baseUrl: 'http://127.0.0.1:9120',
+        port: 9120,
+        portMismatch: { envPort: 9120, filePort: 9440 },
+      },
+    ]);
+  });
+
+  it('treats an invalid discovery record as unavailable', async () => {
+    const dir = appDataDir('club.geekfun.sqlkit');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'mcp-port'), '9121');
+    fs.writeFileSync(path.join(dir, 'mcp-token'), 'a'.repeat(64));
+    fs.writeFileSync(path.join(dir, 'mcp-discovery.json'), JSON.stringify({ port: 9441 }));
+    const { discoverBackends } = await getDiscovery();
+    expect(discoverBackends()).toEqual([]);
+  });
+
   it('rejects a malformed AnyTerm mcp-token while preserving the discovered port', async () => {
     const dir = appDataDir('club.geekfun.anyterm');
     fs.mkdirSync(dir, { recursive: true });

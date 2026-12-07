@@ -139,52 +139,63 @@ const readPortFile = (dir: string): number | undefined => {
   }
 };
 
-const discoverBackend = (cfg: BackendConfig): BackendInfo | null => {
-  const dir = (cfg.dataDirEnvVar && process.env[cfg.dataDirEnvVar]) || appDataDir(cfg.bundleId);
-  const filePort = readPortFile(dir);
-  const envPort = process.env[cfg.envVar];
-  if (envPort) {
-    const port = parseInt(envPort, 10);
-    if (!isNaN(port) && port > 0 && port < 65536) {
-      if (filePort !== undefined && filePort !== port) {
-        return {
-          name: cfg.name,
-          port,
-          baseUrl: `http://127.0.0.1:${port}`,
-          portMismatch: { envPort: port, filePort },
-        };
-      }
-      return {
-        name: cfg.name,
-        port,
-        baseUrl: `http://127.0.0.1:${port}`,
-        // Only attach the disk token when mcp-port confirms the pinned port belongs to this app.
-        ...(cfg.requiresAuthToken
-          ? { accessToken: filePort === port ? readAccessToken(dir) : undefined }
-          : {}),
-      };
+const isAccessToken = (token: unknown): token is string =>
+  typeof token === 'string' && /^[a-f0-9]{64}$/.test(token);
+
+const readDiscoveryFile = (dir: string): { port: number; token: string } | null | undefined => {
+  try {
+    const record = JSON.parse(fs.readFileSync(path.join(dir, 'mcp-discovery.json'), 'utf8')) as {
+      port?: unknown;
+      token?: unknown;
+    } | null;
+    const port = record?.port;
+    const token = record?.token;
+    if (
+      typeof port === 'number' &&
+      Number.isInteger(port) &&
+      port > 0 &&
+      port < 65536 &&
+      isAccessToken(token)
+    ) {
+      return { port, token };
     }
+    return null;
+  } catch (err) {
+    // Fall back to the split files only for bridges that have no atomic record.
+    return err instanceof Error && 'code' in err && err.code === 'ENOENT' ? undefined : null;
   }
-
-  if (filePort !== undefined) {
-    return {
-      name: cfg.name,
-      port: filePort,
-      baseUrl: `http://127.0.0.1:${filePort}`,
-      ...(cfg.requiresAuthToken ? { accessToken: readAccessToken(dir) } : {}),
-    };
-  }
-
-  return null;
 };
 
 const readAccessToken = (dir: string): string | undefined => {
   try {
     const token = fs.readFileSync(path.join(dir, 'mcp-token'), 'utf8').trim();
-    return /^[a-f0-9]{64}$/.test(token) ? token : undefined;
+    return isAccessToken(token) ? token : undefined;
   } catch {
     return undefined;
   }
+};
+
+const discoverBackend = (cfg: BackendConfig): BackendInfo | null => {
+  const dir = (cfg.dataDirEnvVar && process.env[cfg.dataDirEnvVar]) || appDataDir(cfg.bundleId);
+  const record = readDiscoveryFile(dir);
+  if (record === null) return null;
+
+  const filePort = record?.port ?? readPortFile(dir);
+  const pinned = parseInt(process.env[cfg.envVar] ?? '', 10);
+  const envPort = pinned > 0 && pinned < 65536 ? pinned : undefined;
+  const port = envPort ?? filePort;
+  if (port === undefined) return null;
+
+  const info = { name: cfg.name, port, baseUrl: `http://127.0.0.1:${port}` };
+  if (envPort !== undefined && filePort !== undefined && envPort !== filePort) {
+    return { ...info, portMismatch: { envPort, filePort } };
+  }
+
+  if (cfg.requiresAuthToken) {
+    const accessToken = filePort === port ? (record?.token ?? readAccessToken(dir)) : undefined;
+    return { ...info, accessToken };
+  }
+  return info;
 };
 
 export const discoverBackends = (): BackendInfo[] => {

@@ -162,7 +162,7 @@ export class BackendRegistry {
 
       if (!candidate) {
         const parts = [
-          `${cfg.displayName} is not running or its port file is missing.`,
+          `${cfg.displayName} is not running or its discovery files are missing or invalid.`,
           `${launchHint(cfg.name)} and ${cfg.enableAction}, or set ${cfg.envVar}.`,
         ];
         if (cfg.appendStatusHintWhenMissing) {
@@ -185,8 +185,8 @@ export class BackendRegistry {
           status: 'unavailable',
           toolCount: 0,
           hint: [
-            `${cfg.displayName} ${cfg.envVar} is set to ${candidate.portMismatch.envPort}, but mcp-port reports ${candidate.portMismatch.filePort}.`,
-            `Withholding mcp-token to avoid sending it to another process. Update or unset ${cfg.envVar}.`,
+            `${cfg.displayName} ${cfg.envVar} is set to ${candidate.portMismatch.envPort}, but discovery reports port ${candidate.portMismatch.filePort}.`,
+            `Update or unset ${cfg.envVar} so the MCP client can authenticate to the bridge.`,
           ].join(' '),
         };
       }
@@ -211,7 +211,7 @@ export class BackendRegistry {
           status: 'unavailable',
           toolCount: 0,
           hint: [
-            `Port file points to ${candidate.port} but no bridge is responding.`,
+            `Discovery reports port ${candidate.port}, but no bridge is responding.`,
             `${launchHint(cfg.name)}. Once the bridge is running, its tools appear automatically.`,
             cfg.statusHint,
           ].join(' '),

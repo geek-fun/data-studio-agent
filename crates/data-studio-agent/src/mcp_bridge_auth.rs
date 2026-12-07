@@ -1,16 +1,22 @@
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::Path;
 
 use rand::rngs::OsRng;
 use rand::RngCore;
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 pub const TOKEN_HEX_LEN: usize = 64;
-pub const TOKEN_FILE_NAME: &str = "mcp-token";
-pub const PORT_FILE_NAME: &str = "mcp-port";
+pub const DISCOVERY_FILE_NAME: &str = "mcp-discovery.json";
 pub const UNAUTHORIZED_MESSAGE: &str =
     "Unauthorized: missing or invalid MCP bridge token. Update @geek-fun/data-studio-mcp and restart your MCP client.";
+
+#[derive(Deserialize, Serialize)]
+pub struct BridgeDiscovery {
+    pub port: u16,
+    pub token: String,
+}
 
 /// Generate a 256-bit cryptographically random token encoded as 64 lowercase hex characters.
 pub fn generate_token() -> String {
@@ -65,8 +71,33 @@ pub fn ensure_private_dir(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn write_private_atomic(dir: &Path, file_name: &str, contents: &str) -> io::Result<()> {
-    let temp = dir.join(format!(".{file_name}-{}", Uuid::new_v4()));
+fn lock_discovery(dir: &Path) -> io::Result<File> {
+    // Keep the lock file in place so all writers lock the same file across replacements.
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let lock = options.open(dir.join(".mcp-discovery.lock"))?;
+    lock.lock()?;
+    Ok(lock)
+}
+
+/// Publish the port and token together with mode `0600` inside a `0700` directory on Unix.
+/// On Windows the record inherits the app data directory's ACL.
+pub fn write_discovery_file(dir: &Path, port: u16, token: &str) -> io::Result<()> {
+    if port == 0 || !is_valid_token_format(token) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid MCP bridge port or token format",
+        ));
+    }
+    let contents = serde_json::to_vec(&BridgeDiscovery { port, token: token.to_owned() })?;
+    ensure_private_dir(dir)?;
+    let _lock = lock_discovery(dir)?;
+    let temp = dir.join(format!(".{DISCOVERY_FILE_NAME}-{}", Uuid::new_v4()));
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -76,9 +107,10 @@ fn write_private_atomic(dir: &Path, file_name: &str, contents: &str) -> io::Resu
     }
     let write_result = (|| {
         let mut file = options.open(&temp)?;
-        file.write_all(contents.as_bytes())?;
+        file.write_all(&contents)?;
         file.sync_all()?;
-        fs::rename(&temp, dir.join(file_name))
+        drop(file);
+        fs::rename(&temp, dir.join(DISCOVERY_FILE_NAME))
     })();
     if write_result.is_err() {
         let _ = fs::remove_file(&temp);
@@ -86,34 +118,34 @@ fn write_private_atomic(dir: &Path, file_name: &str, contents: &str) -> io::Resu
     write_result
 }
 
-/// Atomically write `mcp-token` (mode `0600` on Unix) before `mcp-port` inside a `0700` dir.
-/// On Windows, files inherit `%APPDATA%` user-profile ACLs restricted to the current user.
-pub fn write_discovery_files(dir: &Path, port: u16, token: &str) -> io::Result<()> {
-    ensure_private_dir(dir)?;
-    write_private_atomic(dir, TOKEN_FILE_NAME, token)?;
-    if let Err(err) = write_private_atomic(dir, PORT_FILE_NAME, &port.to_string()) {
-        clear_discovery_files(dir, port, token);
-        return Err(err);
+pub fn read_discovery_file(dir: &Path) -> io::Result<BridgeDiscovery> {
+    let contents = fs::read(dir.join(DISCOVERY_FILE_NAME))?;
+    let discovery: BridgeDiscovery = serde_json::from_slice(&contents)?;
+    if discovery.port == 0 || !is_valid_token_format(&discovery.token) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid MCP bridge port or token format",
+        ));
+    }
+    Ok(discovery)
+}
+
+/// Remove the record only if it still describes the instance being stopped or cleaned up.
+pub fn clear_discovery_file(dir: &Path, port: u16, token: &str) -> io::Result<()> {
+    let _lock = match lock_discovery(dir) {
+        Ok(lock) => lock,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let saved = match read_discovery_file(dir) {
+        Ok(saved) => saved,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    if saved.port == port && constant_time_eq(token, &saved.token) {
+        fs::remove_file(dir.join(DISCOVERY_FILE_NAME))?;
     }
     Ok(())
-}
-
-/// Remove `mcp-token` and `mcp-port` only when they still belong to this bridge instance.
-pub fn clear_discovery_files(dir: &Path, port: u16, token: &str) {
-    let token_path = dir.join(TOKEN_FILE_NAME);
-    if fs::read_to_string(&token_path).is_ok_and(|saved| constant_time_eq(token, saved.trim())) {
-        let _ = fs::remove_file(&token_path);
-        let port_path = dir.join(PORT_FILE_NAME);
-        if fs::read_to_string(&port_path).is_ok_and(|saved| saved.trim().parse::<u16>() == Ok(port))
-        {
-            let _ = fs::remove_file(&port_path);
-        }
-    }
-}
-
-pub fn remove_stale_discovery_files(dir: &Path) {
-    let _ = fs::remove_file(dir.join(PORT_FILE_NAME));
-    let _ = fs::remove_file(dir.join(TOKEN_FILE_NAME));
 }
 
 #[cfg(test)]
@@ -166,43 +198,57 @@ mod tests {
     }
 
     #[test]
-    fn writes_private_discovery_files_and_clears_only_matching_instance() {
+    fn writes_private_discovery_record_and_clears_only_matching_instance() {
         let dir = std::env::temp_dir().join(format!("dsa-bridge-auth-{}", Uuid::new_v4()));
         let token_one = generate_token();
         let token_two = generate_token();
 
-        write_discovery_files(&dir, 9120, &token_one).unwrap();
-        assert_eq!(fs::read_to_string(dir.join(TOKEN_FILE_NAME)).unwrap(), token_one);
-        assert_eq!(fs::read_to_string(dir.join(PORT_FILE_NAME)).unwrap(), "9120");
+        write_discovery_file(&dir, 9120, &token_one).unwrap();
+        let first = read_discovery_file(&dir).unwrap();
+        assert_eq!(first.port, 9120);
+        assert_eq!(first.token, token_one);
 
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let dir_mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
-            let token_mode =
-                fs::metadata(dir.join(TOKEN_FILE_NAME)).unwrap().permissions().mode() & 0o777;
-            let port_mode =
-                fs::metadata(dir.join(PORT_FILE_NAME)).unwrap().permissions().mode() & 0o777;
+            let record_mode =
+                fs::metadata(dir.join(DISCOVERY_FILE_NAME)).unwrap().permissions().mode() & 0o777;
             assert_eq!(dir_mode, 0o700);
-            assert_eq!(token_mode, 0o600);
-            assert_eq!(port_mode, 0o600);
+            assert_eq!(record_mode, 0o600);
         }
 
-        // Overwrite with a newer instance; old instance cleanup must leave new files alone.
-        write_discovery_files(&dir, 9125, &token_two).unwrap();
-        clear_discovery_files(&dir, 9120, &token_one);
-        assert_eq!(fs::read_to_string(dir.join(TOKEN_FILE_NAME)).unwrap(), token_two);
-        assert_eq!(fs::read_to_string(dir.join(PORT_FILE_NAME)).unwrap(), "9125");
+        write_discovery_file(&dir, 9125, &token_two).unwrap();
+        clear_discovery_file(&dir, first.port, &first.token).unwrap();
+        let second = read_discovery_file(&dir).unwrap();
+        assert_eq!(second.port, 9125);
+        assert_eq!(second.token, token_two);
 
-        clear_discovery_files(&dir, 9125, &token_two);
-        assert!(!dir.join(TOKEN_FILE_NAME).exists());
-        assert!(!dir.join(PORT_FILE_NAME).exists());
+        clear_discovery_file(&dir, second.port, &second.token).unwrap();
+        assert!(!dir.join(DISCOVERY_FILE_NAME).exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
-        write_discovery_files(&dir, 9130, &token_one).unwrap();
-        remove_stale_discovery_files(&dir);
-        assert!(!dir.join(TOKEN_FILE_NAME).exists());
-        assert!(!dir.join(PORT_FILE_NAME).exists());
+    #[test]
+    fn concurrent_cleanup_keeps_the_replacement_record() {
+        let dir = std::env::temp_dir().join(format!("dsa-bridge-auth-{}", Uuid::new_v4()));
+        let old_token = generate_token();
+        let new_token = generate_token();
+        write_discovery_file(&dir, 9120, &old_token).unwrap();
 
-        let _ = fs::remove_dir_all(&dir);
+        let ready = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                ready.wait();
+                clear_discovery_file(&dir, 9120, &old_token).unwrap();
+            });
+            ready.wait();
+            write_discovery_file(&dir, 9120, &new_token).unwrap();
+        });
+
+        let saved = read_discovery_file(&dir).unwrap();
+        assert_eq!(saved.port, 9120);
+        assert_eq!(saved.token, new_token);
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

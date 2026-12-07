@@ -288,7 +288,9 @@ approval_mode = "writes"
 
 ### Network binding and authentication
 
-Both dockit and sqlkit bridges bind to `127.0.0.1` only. On each start, the desktop app writes a random 64-character lowercase hex secret to `mcp-token` (mode `0600` inside a `0700` app data directory on Unix) next to `mcp-port`. The MCP server verifies `/health` app identity without following redirects and sends `Authorization: Bearer <token>` on `/tools` and `/invoke`. When `DOCKIT_MCP_PORT` or `SQLKIT_MCP_PORT` is pinned, the shim only attaches `mcp-token` if `mcp-port` reports the same port. Both bridges also reject requests carrying a browser `Origin` header or a `Host` header other than `127.0.0.1:<port>` or `localhost:<port>`. No traffic leaves the local machine.
+DocKit and SqlKit bind their bridges to `127.0.0.1` and generate a random 64-character lowercase hex token on each start. Bridges using the shared Rust helper write the port and token together in `mcp-discovery.json` (mode `0600` inside a `0700` app data directory on Unix). The shim also reads `mcp-port` and `mcp-token` for desktop builds that still use separate files. When `DOCKIT_MCP_PORT` or `SQLKIT_MCP_PORT` is pinned, the discovered port must match before the shim uses the token.
+
+The MCP server checks the app identity at `/health` without following redirects, then sends `Authorization: Bearer <token>` on `/tools` and `/invoke`. It checks the identity again before retrying with a rotated token. Both bridges reject requests carrying a browser `Origin` header and require a `Host` of `127.0.0.1:<port>` or `localhost:<port>`.
 
 ### Connection isolation
 
@@ -304,5 +306,5 @@ Both dockit and sqlkit bridges bind to `127.0.0.1` only. On each start, the desk
 
 ## Version requirements
 
-- `@geek-fun/data-studio-mcp` >= 0.1.15 (requires `mcp-token` bearer authentication)
+- `@geek-fun/data-studio-mcp` >= 0.1.15 (requires bearer authentication)
 - DocKit >= 2.0.6 or SqlKit >= 1.0.6

@@ -69,17 +69,18 @@ export const createBackendClient = (
 ): BackendClient => {
   const cfg = getBackendConfig(info.name);
   let current = info;
-  const disallowRedirects = () => Boolean(current.accessToken || cfg.requiresAuthToken);
-  const headers = () => ({
+  const disallowRedirects = (target: BackendInfo) =>
+    Boolean(target.accessToken || cfg.requiresAuthToken);
+  const headers = (target: BackendInfo) => ({
     'Content-Type': 'application/json',
     ...identityHeaders(),
-    ...(current.accessToken ? { Authorization: `Bearer ${current.accessToken}` } : {}),
+    ...(target.accessToken ? { Authorization: `Bearer ${target.accessToken}` } : {}),
   });
-  const sendInvoke = (payload: string) =>
-    fetch(`${current.baseUrl}/invoke`, {
+  const sendInvoke = (target: BackendInfo, payload: string) =>
+    fetch(`${target.baseUrl}/invoke`, {
       method: 'POST',
-      headers: headers(),
-      ...(disallowRedirects() ? { redirect: 'error' as const } : {}),
+      headers: headers(target),
+      ...(disallowRedirects(target) ? { redirect: 'error' as const } : {}),
       body: payload,
       signal: AbortSignal.timeout(cfg.invokeTimeoutMs),
     });
@@ -93,15 +94,16 @@ export const createBackendClient = (
     },
 
     async listTools(): Promise<BridgeCatalog> {
-      const res = await fetch(`${current.baseUrl}/tools`, {
+      const target = current;
+      const res = await fetch(`${target.baseUrl}/tools`, {
         method: 'POST',
-        headers: headers(),
-        ...(disallowRedirects() ? { redirect: 'error' as const } : {}),
+        headers: headers(target),
+        ...(disallowRedirects(target) ? { redirect: 'error' as const } : {}),
         signal: AbortSignal.timeout(5_000),
       });
 
       if (!res.ok) {
-        throw new BridgeHttpError(current.name, res.status, res.statusText);
+        throw new BridgeHttpError(target.name, res.status, res.statusText);
       }
 
       const body = (await res.json()) as {
@@ -122,17 +124,20 @@ export const createBackendClient = (
           : { name, args: restArgs, connection_id: String(connection_id) };
       const payload = JSON.stringify(body);
 
-      let res = await sendInvoke(payload);
+      const sent = current;
+      let res = await sendInvoke(sent, payload);
       if (res.status === 401 && options?.refresh) {
+        const beforeRefresh = current;
         const refreshed = options.refresh();
         if (
-          refreshed &&
-          !refreshed.portMismatch &&
+          refreshed?.name === sent.name &&
           refreshed.accessToken &&
-          (refreshed.accessToken !== current.accessToken || refreshed.baseUrl !== current.baseUrl)
+          (refreshed.accessToken !== sent.accessToken || refreshed.baseUrl !== sent.baseUrl) &&
+          (await probeBackend(refreshed))
         ) {
-          current = refreshed;
-          res = await sendInvoke(payload);
+          if (current === beforeRefresh) current = refreshed;
+          void res.body?.cancel().catch(() => {});
+          res = await sendInvoke(refreshed, payload);
         }
       }
 
@@ -141,7 +146,7 @@ export const createBackendClient = (
   };
 };
 
-/** Any HTTP response (even 404) proves the port is listening — guards against stale port files. */
+/** Verify the bridge identity before using an authenticated endpoint. */
 export const probeBackend = async (info: BackendInfo): Promise<boolean> => {
   const cfg = getBackendConfig(info.name);
   try {

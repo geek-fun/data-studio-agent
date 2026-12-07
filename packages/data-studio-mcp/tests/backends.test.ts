@@ -1,4 +1,4 @@
-import { describe, it, expect, afterAll } from 'vitest';
+import { describe, it, expect, afterAll, vi } from 'vitest';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { BridgeHttpError, createBackendClient, probeBackend } from '../src/backends.js';
 
@@ -241,33 +241,36 @@ describe('BackendClient', () => {
     expect(targetHit).toBe(false);
   });
 
-  it('retries invokeTool once after refreshing a rotated token on HTTP 401', async () => {
+  it('checks bridge identity before retrying on a new port with a rotated token', async () => {
     const oldToken = '1'.repeat(64);
     const newToken = '2'.repeat(64);
-    const seenTokens: Array<string | undefined> = [];
-    const port = await startCustomServer((req, res) => {
-      seenTokens.push(req.headers.authorization);
-      if (req.headers.authorization !== `Bearer ${newToken}`) {
-        res.writeHead(401, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ status: 401, message: 'Unauthorized' }));
+    const requests: Array<{ path: string | undefined; auth: string | undefined }> = [];
+    const oldPort = await startCustomServer((_req, res) => {
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ status: 401, message: 'Unauthorized' }));
+    });
+    const newPort = await startCustomServer((req, res) => {
+      requests.push({ path: req.url, auth: req.headers.authorization });
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      if (req.url === '/health') {
+        res.end(JSON.stringify({ status: 'ok', app: 'dockit' }));
         return;
       }
-      res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ status: 200, data: { retried: true } }));
     });
 
     const client = createBackendClient(
       {
         name: 'dockit',
-        port,
-        baseUrl: `http://127.0.0.1:${port}`,
+        port: oldPort,
+        baseUrl: `http://127.0.0.1:${oldPort}`,
         accessToken: oldToken,
       },
       {
         refresh: () => ({
           name: 'dockit',
-          port,
-          baseUrl: `http://127.0.0.1:${port}`,
+          port: newPort,
+          baseUrl: `http://127.0.0.1:${newPort}`,
           accessToken: newToken,
         }),
       },
@@ -275,7 +278,60 @@ describe('BackendClient', () => {
 
     const result = await client.invokeTool('es__search', {});
     expect(result).toEqual({ status: 200, data: { retried: true } });
-    expect(seenTokens).toEqual([`Bearer ${oldToken}`, `Bearer ${newToken}`]);
+    expect(requests).toEqual([
+      { path: '/health', auth: undefined },
+      { path: '/invoke', auth: `Bearer ${newToken}` },
+    ]);
+  });
+
+  it('retries both calls when concurrent requests used the old token', async () => {
+    const info = {
+      name: 'dockit' as const,
+      port: 9120,
+      baseUrl: 'http://127.0.0.1:9120',
+      accessToken: '1'.repeat(64),
+    };
+    const rotated = { ...info, accessToken: '2'.repeat(64) };
+    const unauthorized = () => Response.json({ status: 401 }, { status: 401 });
+    let releaseSecond!: () => void;
+    const secondResponse = new Promise<void>(resolve => {
+      releaseSecond = resolve;
+    });
+    const fetcher = vi
+      .spyOn(globalThis, 'fetch')
+      .mockImplementationOnce(async () => unauthorized())
+      .mockImplementationOnce(async () => {
+        await secondResponse;
+        return unauthorized();
+      })
+      .mockImplementation(async url => {
+        return String(url).endsWith('/health')
+          ? Response.json({ app: 'dockit' })
+          : Response.json({ status: 200 });
+      });
+
+    try {
+      const client = createBackendClient(info, { refresh: () => rotated });
+      const first = client.invokeTool('list_databases', {});
+      const second = client.invokeTool('list_databases', {});
+      const firstResult = await first;
+      releaseSecond();
+      const secondResult = await second;
+
+      expect([firstResult.status, secondResult.status]).toEqual([200, 200]);
+      const invokeTokens = fetcher.mock.calls
+        .filter(([url]) => String(url).endsWith('/invoke'))
+        .map(([, init]) => new Headers(init?.headers).get('Authorization'));
+      expect(invokeTokens).toEqual([
+        `Bearer ${info.accessToken}`,
+        `Bearer ${info.accessToken}`,
+        `Bearer ${rotated.accessToken}`,
+        `Bearer ${rotated.accessToken}`,
+      ]);
+    } finally {
+      releaseSecond();
+      fetcher.mockRestore();
+    }
   });
 
   it('returns structured InvokeResult when bridge sends non-JSON 401 error', async () => {
