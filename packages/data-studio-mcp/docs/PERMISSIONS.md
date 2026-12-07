@@ -306,5 +306,5 @@ The MCP server checks the app identity at `/health` without following redirects,
 
 ## Version requirements
 
-- `@geek-fun/data-studio-mcp` >= 0.1.15 (requires bearer authentication)
+- A release of `@geek-fun/data-studio-mcp` that supports bearer authentication for DocKit and SqlKit
 - DocKit >= 2.0.6 or SqlKit >= 1.0.6
