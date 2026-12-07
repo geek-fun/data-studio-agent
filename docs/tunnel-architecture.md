@@ -264,7 +264,7 @@ crates/data-studio-agent/src/net/
   socks5.rs       Inbound SOCKS5 handler (10s handshake timeout, rejects BIND / UDP ASSOCIATE)
   proxy.rs        system_proxy_for (redacted URI) and resolve_system_proxy (preserves Basic auth header + macOS ExceptionsList validation)
   ssh.rs          SshHandler, connect_hop, SshChain (in-memory multi-hop, spawn_blocking host-key check), route_dialer
-  auth.rs         AuthProvider trait, Credentials, StoredAuth (Unix UDS, Windows named pipe with Pageant fallback)
+  auth.rs         AuthProvider and HopConnector traits, Credentials, StoredAuth (Unix UDS, Windows Pageant/named pipe auth fallback with reconnect)
   known_hosts.rs  HostKeyVerifier trait, KnownHosts TOFU store (case normalization, multi-host/corrupt unpin, legacy JSON support)
   ssh_config.rs   ~/.ssh/config parser (Host, HostName, Port, User, IdentityFile), expand_home, char-based wildcard_match
   forward.rs      DynamicProtocol, ForwardSpec, RemoteRoutes (fixed-port pre-registration), RunningTunnel, AtomicU64 byte counters, transient accept backoff

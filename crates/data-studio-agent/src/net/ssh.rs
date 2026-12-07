@@ -5,11 +5,12 @@ use std::{
     time::Duration,
 };
 
+use async_trait::async_trait;
 use russh::client::{self, DisconnectReason, Handle};
 use tokio::time::timeout;
 
 use super::{
-    auth::AuthProvider,
+    auth::{AuthProvider, HopConnector},
     dial::{
         AuthorizedHttpConnectClient, Dialer, Direct, HttpConnectClient, Socks5Client, SshDialer,
     },
@@ -172,26 +173,29 @@ impl SshChain {
                 address: endpoint.address.clone(),
                 source: Box::new(source),
             };
-            let mut handle = match connect_hop(
+            let connector = ChainHopConnector {
                 endpoint,
-                dialer.as_ref(),
-                Arc::clone(&verifier),
-                if final_hop { chain.routes.clone() } else { RemoteRoutes::default() },
-                on_disconnect.clone().filter(|_| final_hop),
-            )
-            .await
-            {
+                dialer: dialer.as_ref(),
+                verifier: Arc::clone(&verifier),
+                routes: if final_hop { chain.routes.clone() } else { RemoteRoutes::default() },
+                on_disconnect: on_disconnect.clone().filter(|_| final_hop),
+                latest_gate: Mutex::new(None),
+            };
+            let mut handle = match connector.connect().await {
                 Ok(handle) => handle,
                 Err(error) => {
                     chain.disconnect().await;
                     return Err(at_hop(error));
                 },
             };
-            if let Err(error) = auth.authenticate(index, endpoint, &mut handle).await {
+            if let Err(error) =
+                auth.authenticate_with_reconnect(index, endpoint, &mut handle, &connector).await
+            {
                 end_connection(&handle).await;
                 chain.disconnect().await;
                 return Err(at_hop(error));
             }
+            connector.arm_disconnect();
             let handle = Arc::new(handle);
             dialer = Arc::new(SshDialer(Arc::clone(&handle)));
             chain.handles.push(handle);
@@ -267,7 +271,94 @@ pub fn route_dialer(
     }
 }
 
-async fn end_connection(handle: &Handle<SshHandler>) {
+struct DisconnectGate {
+    callback: OnDisconnect,
+    state: Mutex<DisconnectGateState>,
+}
+
+struct DisconnectGateState {
+    armed: bool,
+    fired: bool,
+}
+
+impl DisconnectGate {
+    fn new(callback: OnDisconnect) -> Arc<Self> {
+        Arc::new(Self {
+            callback,
+            state: Mutex::new(DisconnectGateState { armed: false, fired: false }),
+        })
+    }
+
+    fn hook(self: &Arc<Self>) -> OnDisconnect {
+        let gate = Arc::clone(self);
+        Arc::new(move || {
+            let should_call = {
+                let mut state = gate.state.lock().unwrap();
+                if state.fired {
+                    return;
+                }
+                state.fired = true;
+                state.armed
+            };
+            if should_call {
+                (gate.callback)();
+            }
+        })
+    }
+
+    fn arm(&self) {
+        let should_call = {
+            let mut state = self.state.lock().unwrap();
+            state.armed = true;
+            state.fired
+        };
+        if should_call {
+            (self.callback)();
+        }
+    }
+}
+
+struct ChainHopConnector<'a> {
+    endpoint: &'a Endpoint,
+    dialer: &'a dyn Dialer,
+    verifier: Arc<dyn HostKeyVerifier>,
+    routes: RemoteRoutes,
+    on_disconnect: Option<OnDisconnect>,
+    latest_gate: Mutex<Option<Arc<DisconnectGate>>>,
+}
+
+impl ChainHopConnector<'_> {
+    async fn connect(&self) -> Result<Handle<SshHandler>, NetError> {
+        let gate =
+            self.on_disconnect.as_ref().map(|callback| DisconnectGate::new(Arc::clone(callback)));
+        let hook = gate.as_ref().map(DisconnectGate::hook);
+        let handle = connect_hop(
+            self.endpoint,
+            self.dialer,
+            Arc::clone(&self.verifier),
+            self.routes.clone(),
+            hook,
+        )
+        .await?;
+        *self.latest_gate.lock().unwrap() = gate;
+        Ok(handle)
+    }
+
+    fn arm_disconnect(&self) {
+        if let Some(gate) = self.latest_gate.lock().unwrap().take() {
+            gate.arm();
+        }
+    }
+}
+
+#[async_trait]
+impl HopConnector for ChainHopConnector<'_> {
+    async fn reconnect(&self) -> Result<Handle<SshHandler>, NetError> {
+        self.connect().await
+    }
+}
+
+pub(crate) async fn end_connection(handle: &Handle<SshHandler>) {
     let _ = timeout(
         Duration::from_secs(2),
         handle.disconnect(russh::Disconnect::ByApplication, "", "en"),
