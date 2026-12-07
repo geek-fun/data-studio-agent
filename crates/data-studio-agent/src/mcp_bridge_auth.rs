@@ -9,6 +9,8 @@ use uuid::Uuid;
 
 pub const TOKEN_HEX_LEN: usize = 64;
 pub const DISCOVERY_FILE_NAME: &str = "mcp-discovery.json";
+const LEGACY_PORT_FILE_NAME: &str = "mcp-port";
+const LEGACY_TOKEN_FILE_NAME: &str = "mcp-token";
 pub const UNAUTHORIZED_MESSAGE: &str =
     "Unauthorized: missing or invalid MCP bridge token. Update @geek-fun/data-studio-mcp and restart your MCP client.";
 
@@ -114,6 +116,10 @@ pub fn write_discovery_file(dir: &Path, port: u16, token: &str) -> io::Result<()
     })();
     if write_result.is_err() {
         let _ = fs::remove_file(&temp);
+    } else {
+        // Clear pre-upgrade split files under the lock so shutdown does not expose stale leftovers.
+        let _ = fs::remove_file(dir.join(LEGACY_PORT_FILE_NAME));
+        let _ = fs::remove_file(dir.join(LEGACY_TOKEN_FILE_NAME));
     }
     write_result
 }
@@ -249,6 +255,24 @@ mod tests {
         let saved = read_discovery_file(&dir).unwrap();
         assert_eq!(saved.port, 9120);
         assert_eq!(saved.token, new_token);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn write_discovery_file_removes_legacy_split_files() {
+        let dir = std::env::temp_dir().join(format!("dsa-bridge-legacy-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(LEGACY_PORT_FILE_NAME), "9120").unwrap();
+        fs::write(dir.join(LEGACY_TOKEN_FILE_NAME), "a".repeat(64)).unwrap();
+
+        let token = generate_token();
+        write_discovery_file(&dir, 9121, &token).unwrap();
+        assert!(!dir.join(LEGACY_PORT_FILE_NAME).exists());
+        assert!(!dir.join(LEGACY_TOKEN_FILE_NAME).exists());
+        let saved = read_discovery_file(&dir).unwrap();
+        assert_eq!(saved.port, 9121);
+        assert_eq!(saved.token, token);
+
         fs::remove_dir_all(&dir).unwrap();
     }
 }
