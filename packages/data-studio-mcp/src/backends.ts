@@ -45,33 +45,63 @@ export type BackendClient = {
   invokeTool(name: string, args: Record<string, unknown>): Promise<InvokeResult>;
 };
 
-export const createBackendClient = (info: BackendInfo): BackendClient => {
+export type BackendClientOptions = {
+  refresh?: () => BackendInfo | null;
+};
+
+const parseInvokeResponse = async (res: Response): Promise<InvokeResult> => {
+  try {
+    return (await res.json()) as InvokeResult;
+  } catch (err) {
+    if (!res.ok) {
+      return {
+        status: res.status,
+        message: res.statusText || `HTTP ${res.status}`,
+      };
+    }
+    throw err;
+  }
+};
+
+export const createBackendClient = (
+  info: BackendInfo,
+  options?: BackendClientOptions,
+): BackendClient => {
   const cfg = getBackendConfig(info.name);
-  const disallowRedirects = Boolean(info.accessToken || cfg.requiresAuthToken);
+  let current = info;
+  const disallowRedirects = () => Boolean(current.accessToken || cfg.requiresAuthToken);
   const headers = () => ({
     'Content-Type': 'application/json',
     ...identityHeaders(),
-    ...(info.accessToken ? { Authorization: `Bearer ${info.accessToken}` } : {}),
+    ...(current.accessToken ? { Authorization: `Bearer ${current.accessToken}` } : {}),
   });
+  const sendInvoke = (payload: string) =>
+    fetch(`${current.baseUrl}/invoke`, {
+      method: 'POST',
+      headers: headers(),
+      ...(disallowRedirects() ? { redirect: 'error' as const } : {}),
+      body: payload,
+      signal: AbortSignal.timeout(cfg.invokeTimeoutMs),
+    });
   return {
     get name() {
-      return info.name;
+      return current.name;
     },
 
     get baseUrl() {
-      return info.baseUrl;
+      return current.baseUrl;
     },
 
     async listTools(): Promise<BridgeCatalog> {
-      const res = await fetch(`${info.baseUrl}/tools`, {
+      const res = await fetch(`${current.baseUrl}/tools`, {
         method: 'POST',
         headers: headers(),
-        ...(disallowRedirects ? { redirect: 'error' as const } : {}),
+        ...(disallowRedirects() ? { redirect: 'error' as const } : {}),
         signal: AbortSignal.timeout(5_000),
       });
 
       if (!res.ok) {
-        throw new BridgeHttpError(info.name, res.status, res.statusText);
+        throw new BridgeHttpError(current.name, res.status, res.statusText);
       }
 
       const body = (await res.json()) as {
@@ -90,16 +120,23 @@ export const createBackendClient = (info: BackendInfo): BackendClient => {
         connection_id === undefined
           ? { name, args: restArgs }
           : { name, args: restArgs, connection_id: String(connection_id) };
+      const payload = JSON.stringify(body);
 
-      const res = await fetch(`${info.baseUrl}/invoke`, {
-        method: 'POST',
-        headers: headers(),
-        ...(disallowRedirects ? { redirect: 'error' as const } : {}),
-        body: JSON.stringify(body),
-        signal: AbortSignal.timeout(cfg.invokeTimeoutMs),
-      });
+      let res = await sendInvoke(payload);
+      if (res.status === 401 && options?.refresh) {
+        const refreshed = options.refresh();
+        if (
+          refreshed &&
+          !refreshed.portMismatch &&
+          refreshed.accessToken &&
+          (refreshed.accessToken !== current.accessToken || refreshed.baseUrl !== current.baseUrl)
+        ) {
+          current = refreshed;
+          res = await sendInvoke(payload);
+        }
+      }
 
-      return (await res.json()) as InvokeResult;
+      return await parseInvokeResponse(res);
     },
   };
 };
@@ -108,6 +145,7 @@ export const createBackendClient = (info: BackendInfo): BackendClient => {
 export const probeBackend = async (info: BackendInfo): Promise<boolean> => {
   const cfg = getBackendConfig(info.name);
   try {
+    if (info.portMismatch) return false;
     if (cfg.requiresAuthToken && !info.accessToken) return false;
     if (cfg.healthAppName) {
       const response = await fetch(`${info.baseUrl}/health`, {

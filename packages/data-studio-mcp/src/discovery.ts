@@ -9,6 +9,10 @@ export type BackendInfo = {
   port: number;
   baseUrl: string;
   accessToken?: string;
+  portMismatch?: {
+    envPort: number;
+    filePort: number;
+  };
 };
 
 export const TRAY_STATUS_HINT = 'Its tray icon shows the MCP Bridge status.';
@@ -44,12 +48,16 @@ export const KNOWN_BACKENDS: readonly BackendConfig[] = [
     bundleId: 'club.geekfun.dockit',
     defaultPort: 9120,
     envVar: 'DOCKIT_MCP_PORT',
-    requiresAuthToken: false,
+    dataDirEnvVar: 'DOCKIT_MCP_DATA_DIR',
+    requiresAuthToken: true,
+    healthAppName: 'dockit',
     invokeTimeoutMs: DEFAULT_INVOKE_TIMEOUT_MS,
     supportsConnections: true,
     enableAction: 'enable MCP Bridge auto-start',
     statusHint: TRAY_STATUS_HINT,
     appendStatusHintWhenMissing: true,
+    authRejectedHint:
+      'Update DocKit (>= 2.0.6) and @geek-fun/data-studio-mcp, confirm your subscription is active, and restart your MCP client.',
   },
   {
     name: 'sqlkit',
@@ -57,12 +65,16 @@ export const KNOWN_BACKENDS: readonly BackendConfig[] = [
     bundleId: 'club.geekfun.sqlkit',
     defaultPort: 9121,
     envVar: 'SQLKIT_MCP_PORT',
-    requiresAuthToken: false,
+    dataDirEnvVar: 'SQLKIT_MCP_DATA_DIR',
+    requiresAuthToken: true,
+    healthAppName: 'sqlkit',
     invokeTimeoutMs: DEFAULT_INVOKE_TIMEOUT_MS,
     supportsConnections: true,
     enableAction: 'enable MCP Bridge auto-start',
     statusHint: TRAY_STATUS_HINT,
     appendStatusHintWhenMissing: true,
+    authRejectedHint:
+      'Update SqlKit (>= 1.0.6) and @geek-fun/data-studio-mcp, confirm your subscription is active, and restart your MCP client.',
   },
   {
     name: 'anyterm',
@@ -116,31 +128,51 @@ export const appDataDir = (bundleId: string, platform = os.platform()): string =
   return path.join(home, '.local', 'share', bundleId);
 };
 
-const discoverBackend = (cfg: BackendConfig): BackendInfo | null => {
-  const dir = (cfg.dataDirEnvVar && process.env[cfg.dataDirEnvVar]) || appDataDir(cfg.bundleId);
-  const backendInfo = (port: number): BackendInfo => ({
-    name: cfg.name,
-    port,
-    baseUrl: `http://127.0.0.1:${port}`,
-    ...(cfg.requiresAuthToken ? { accessToken: readAccessToken(dir) } : {}),
-  });
-  const envPort = process.env[cfg.envVar];
-  if (envPort) {
-    const port = parseInt(envPort, 10);
-    if (!isNaN(port) && port > 0 && port < 65536) {
-      return backendInfo(port);
-    }
-  }
-
+const readPortFile = (dir: string): number | undefined => {
   const portFile = path.join(dir, 'mcp-port');
   try {
     const content = fs.readFileSync(portFile, 'utf-8').trim();
     const port = parseInt(content, 10);
-    if (!isNaN(port) && port > 0 && port < 65536) {
-      return backendInfo(port);
-    }
+    return !isNaN(port) && port > 0 && port < 65536 ? port : undefined;
   } catch {
-    // Port file not found
+    return undefined;
+  }
+};
+
+const discoverBackend = (cfg: BackendConfig): BackendInfo | null => {
+  const dir = (cfg.dataDirEnvVar && process.env[cfg.dataDirEnvVar]) || appDataDir(cfg.bundleId);
+  const filePort = readPortFile(dir);
+  const envPort = process.env[cfg.envVar];
+  if (envPort) {
+    const port = parseInt(envPort, 10);
+    if (!isNaN(port) && port > 0 && port < 65536) {
+      if (filePort !== undefined && filePort !== port) {
+        return {
+          name: cfg.name,
+          port,
+          baseUrl: `http://127.0.0.1:${port}`,
+          portMismatch: { envPort: port, filePort },
+        };
+      }
+      return {
+        name: cfg.name,
+        port,
+        baseUrl: `http://127.0.0.1:${port}`,
+        // Only attach the disk token when mcp-port confirms the pinned port belongs to this app.
+        ...(cfg.requiresAuthToken
+          ? { accessToken: filePort === port ? readAccessToken(dir) : undefined }
+          : {}),
+      };
+    }
+  }
+
+  if (filePort !== undefined) {
+    return {
+      name: cfg.name,
+      port: filePort,
+      baseUrl: `http://127.0.0.1:${filePort}`,
+      ...(cfg.requiresAuthToken ? { accessToken: readAccessToken(dir) } : {}),
+    };
   }
 
   return null;

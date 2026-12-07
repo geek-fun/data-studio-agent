@@ -54,6 +54,8 @@ const searchTool = {
   metadata: { riskLevel: 'safe' },
 };
 
+const TEST_TOKEN = 'a'.repeat(64);
+
 describe('BackendRegistry', () => {
   it('S2: reports both backends unavailable with hints when none reachable', async () => {
     const registry = makeRegistry();
@@ -77,12 +79,12 @@ describe('BackendRegistry', () => {
 
   it('S2b: reports discovered-but-unreachable backends with their port and a hint', async () => {
     const candidates: BackendInfo[] = [
-      { name: 'sqlkit', port: 9121, baseUrl: 'http://127.0.0.1:9121' },
+      { name: 'sqlkit', port: 9121, baseUrl: 'http://127.0.0.1:9121', accessToken: TEST_TOKEN },
       {
         name: 'anyterm',
         port: 9122,
         baseUrl: 'http://127.0.0.1:9122',
-        accessToken: 'a'.repeat(64),
+        accessToken: TEST_TOKEN,
       },
     ];
     const registry = makeRegistry({ candidates, reachable: new Set() });
@@ -157,10 +159,39 @@ describe('BackendRegistry', () => {
     expect(snap.clients.has('anyterm')).toBe(false);
   });
 
+  it('reports portMismatch hint and refuses to probe when pinned env port conflicts with mcp-port', async () => {
+    const candidates: BackendInfo[] = [
+      {
+        name: 'dockit',
+        port: 9120,
+        baseUrl: 'http://127.0.0.1:9120',
+        portMismatch: { envPort: 9120, filePort: 54321 },
+      },
+    ];
+    let probed = false;
+    const registry = new BackendRegistry({
+      readonly: false,
+      pollIntervalMs: 60_000,
+      discover: () => candidates,
+      probe: async () => {
+        probed = true;
+        return true;
+      },
+    });
+    registries.push(registry);
+    await registry.start();
+    const dockit = registry.snapshot().statuses.find(s => s.name === 'dockit');
+    expect(probed).toBe(false);
+    expect(dockit?.status).toBe('unavailable');
+    expect(dockit?.hint).toContain('DOCKIT_MCP_PORT');
+    expect(dockit?.hint).toContain('54321');
+    expect(registry.snapshot().clients.has('dockit')).toBe(false);
+  });
+
   it('S6: registers tools from reachable backends and marks them connected', async () => {
     const port = await startMockBackend([searchTool]);
     const candidates: BackendInfo[] = [
-      { name: 'dockit', port, baseUrl: `http://127.0.0.1:${port}` },
+      { name: 'dockit', port, baseUrl: `http://127.0.0.1:${port}`, accessToken: TEST_TOKEN },
     ];
     const registry = makeRegistry({ candidates, reachable: new Set(['dockit']) });
     await registry.start();
@@ -196,7 +227,9 @@ describe('BackendRegistry', () => {
     expect(registry.snapshot().tools).toEqual([]);
     expect(onChangeCalls).toBe(0);
 
-    candidates = [{ name: 'dockit', port, baseUrl: `http://127.0.0.1:${port}` }];
+    candidates = [
+      { name: 'dockit', port, baseUrl: `http://127.0.0.1:${port}`, accessToken: TEST_TOKEN },
+    ];
     reachable.add('dockit');
     const changed = await registry.refresh();
     expect(changed).toBe(true);
@@ -211,7 +244,7 @@ describe('BackendRegistry', () => {
   it('S3b: removes tools and notifies when a backend goes offline', async () => {
     const port = await startMockBackend([searchTool]);
     const candidates: BackendInfo[] = [
-      { name: 'dockit', port, baseUrl: `http://127.0.0.1:${port}` },
+      { name: 'dockit', port, baseUrl: `http://127.0.0.1:${port}`, accessToken: TEST_TOKEN },
     ];
     const reachable = new Set<string>(['dockit']);
     const registry = new BackendRegistry({
@@ -248,7 +281,9 @@ describe('BackendRegistry', () => {
     const registry = new BackendRegistry({
       readonly: false,
       pollIntervalMs: 60_000,
-      discover: () => [{ name: 'dockit', port: 9120, baseUrl: 'http://127.0.0.1:9120' }],
+      discover: () => [
+        { name: 'dockit', port: 9120, baseUrl: 'http://127.0.0.1:9120', accessToken: TEST_TOKEN },
+      ],
       probe: async () => {
         probeCalls += 1;
         await probeGate;

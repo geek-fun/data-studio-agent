@@ -286,9 +286,9 @@ approval_mode = "writes"
 
 2. **Server enforcement layer**: The dockit/sqlkit bridge enforces the permission mode regardless of client behavior. If the bridge is in Read Only mode, it rejects Elevated and Destructive calls at the HTTP level. The MCP server passes through the rejection as an error result. Denied calls carry actionable guidance (see [Deny errors](#deny-errors-carry-actionable-guidance)) so agents can tell the user how to lift the gate.
 
-### Network binding
+### Network binding and authentication
 
-Both dockit and sqlkit bridges bind to `127.0.0.1` only. The MCP server connects to `http://127.0.0.1:<port>`. No traffic leaves the local machine.
+Both dockit and sqlkit bridges bind to `127.0.0.1` only. On each start, the desktop app writes a random 64-character lowercase hex secret to `mcp-token` (mode `0600` inside a `0700` app data directory on Unix) next to `mcp-port`. The MCP server verifies `/health` app identity without following redirects and sends `Authorization: Bearer <token>` on `/tools` and `/invoke`. When `DOCKIT_MCP_PORT` or `SQLKIT_MCP_PORT` is pinned, the shim only attaches `mcp-token` if `mcp-port` reports the same port. Both bridges also reject requests carrying a browser `Origin` header or a `Host` header other than `127.0.0.1:<port>` or `localhost:<port>`. No traffic leaves the local machine.
 
 ### Connection isolation
 
@@ -304,5 +304,5 @@ Both dockit and sqlkit bridges bind to `127.0.0.1` only. The MCP server connects
 
 ## Version requirements
 
-- `@geek-fun/data-studio-mcp` >= 0.1.4
-- dockit or sqlkit with Phase 4 MCP bridge (permission modes, tool annotations, connection allowlist)
+- `@geek-fun/data-studio-mcp` >= 0.1.15 (requires `mcp-token` bearer authentication)
+- DocKit >= 2.0.6 or SqlKit >= 1.0.6
