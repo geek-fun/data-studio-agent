@@ -9,6 +9,10 @@ export type BackendInfo = {
   port: number;
   baseUrl: string;
   accessToken?: string;
+  portMismatch?: {
+    envPort: number;
+    filePort: number;
+  };
 };
 
 export const TRAY_STATUS_HINT = 'Its tray icon shows the MCP Bridge status.';
@@ -44,12 +48,16 @@ export const KNOWN_BACKENDS: readonly BackendConfig[] = [
     bundleId: 'club.geekfun.dockit',
     defaultPort: 9120,
     envVar: 'DOCKIT_MCP_PORT',
-    requiresAuthToken: false,
+    dataDirEnvVar: 'DOCKIT_MCP_DATA_DIR',
+    requiresAuthToken: true,
+    healthAppName: 'dockit',
     invokeTimeoutMs: DEFAULT_INVOKE_TIMEOUT_MS,
     supportsConnections: true,
     enableAction: 'enable MCP Bridge auto-start',
     statusHint: TRAY_STATUS_HINT,
     appendStatusHintWhenMissing: true,
+    authRejectedHint:
+      'Update DocKit (>= 2.0.6) and @geek-fun/data-studio-mcp, confirm your subscription is active, and restart your MCP client.',
   },
   {
     name: 'sqlkit',
@@ -57,12 +65,16 @@ export const KNOWN_BACKENDS: readonly BackendConfig[] = [
     bundleId: 'club.geekfun.sqlkit',
     defaultPort: 9121,
     envVar: 'SQLKIT_MCP_PORT',
-    requiresAuthToken: false,
+    dataDirEnvVar: 'SQLKIT_MCP_DATA_DIR',
+    requiresAuthToken: true,
+    healthAppName: 'sqlkit',
     invokeTimeoutMs: DEFAULT_INVOKE_TIMEOUT_MS,
     supportsConnections: true,
     enableAction: 'enable MCP Bridge auto-start',
     statusHint: TRAY_STATUS_HINT,
     appendStatusHintWhenMissing: true,
+    authRejectedHint:
+      'Update SqlKit (>= 1.0.6) and @geek-fun/data-studio-mcp, confirm your subscription is active, and restart your MCP client.',
   },
   {
     name: 'anyterm',
@@ -116,43 +128,74 @@ export const appDataDir = (bundleId: string, platform = os.platform()): string =
   return path.join(home, '.local', 'share', bundleId);
 };
 
-const discoverBackend = (cfg: BackendConfig): BackendInfo | null => {
-  const dir = (cfg.dataDirEnvVar && process.env[cfg.dataDirEnvVar]) || appDataDir(cfg.bundleId);
-  const backendInfo = (port: number): BackendInfo => ({
-    name: cfg.name,
-    port,
-    baseUrl: `http://127.0.0.1:${port}`,
-    ...(cfg.requiresAuthToken ? { accessToken: readAccessToken(dir) } : {}),
-  });
-  const envPort = process.env[cfg.envVar];
-  if (envPort) {
-    const port = parseInt(envPort, 10);
-    if (!isNaN(port) && port > 0 && port < 65536) {
-      return backendInfo(port);
-    }
-  }
-
+const readPortFile = (dir: string): number | undefined => {
   const portFile = path.join(dir, 'mcp-port');
   try {
     const content = fs.readFileSync(portFile, 'utf-8').trim();
     const port = parseInt(content, 10);
-    if (!isNaN(port) && port > 0 && port < 65536) {
-      return backendInfo(port);
-    }
+    return !isNaN(port) && port > 0 && port < 65536 ? port : undefined;
   } catch {
-    // Port file not found
+    return undefined;
   }
+};
 
-  return null;
+const isAccessToken = (token: unknown): token is string =>
+  typeof token === 'string' && /^[a-f0-9]{64}$/.test(token);
+
+const readDiscoveryFile = (dir: string): { port: number; token: string } | null | undefined => {
+  try {
+    const record = JSON.parse(fs.readFileSync(path.join(dir, 'mcp-discovery.json'), 'utf8')) as {
+      port?: unknown;
+      token?: unknown;
+    } | null;
+    const port = record?.port;
+    const token = record?.token;
+    if (
+      typeof port === 'number' &&
+      Number.isInteger(port) &&
+      port > 0 &&
+      port < 65536 &&
+      isAccessToken(token)
+    ) {
+      return { port, token };
+    }
+    return null;
+  } catch (err) {
+    // Fall back to the split files only for bridges that have no atomic record.
+    return err instanceof Error && 'code' in err && err.code === 'ENOENT' ? undefined : null;
+  }
 };
 
 const readAccessToken = (dir: string): string | undefined => {
   try {
     const token = fs.readFileSync(path.join(dir, 'mcp-token'), 'utf8').trim();
-    return /^[a-f0-9]{64}$/.test(token) ? token : undefined;
+    return isAccessToken(token) ? token : undefined;
   } catch {
     return undefined;
   }
+};
+
+const discoverBackend = (cfg: BackendConfig): BackendInfo | null => {
+  const dir = (cfg.dataDirEnvVar && process.env[cfg.dataDirEnvVar]) || appDataDir(cfg.bundleId);
+  const record = readDiscoveryFile(dir);
+  if (record === null) return null;
+
+  const filePort = record?.port ?? readPortFile(dir);
+  const pinned = parseInt(process.env[cfg.envVar] ?? '', 10);
+  const envPort = pinned > 0 && pinned < 65536 ? pinned : undefined;
+  const port = envPort ?? filePort;
+  if (port === undefined) return null;
+
+  const info = { name: cfg.name, port, baseUrl: `http://127.0.0.1:${port}` };
+  if (envPort !== undefined && filePort !== undefined && envPort !== filePort) {
+    return { ...info, portMismatch: { envPort, filePort } };
+  }
+
+  if (cfg.requiresAuthToken) {
+    const accessToken = filePort === port ? (record?.token ?? readAccessToken(dir)) : undefined;
+    return { ...info, accessToken };
+  }
+  return info;
 };
 
 export const discoverBackends = (): BackendInfo[] => {

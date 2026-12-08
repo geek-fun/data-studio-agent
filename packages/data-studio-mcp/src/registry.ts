@@ -89,7 +89,14 @@ export class BackendRegistry {
     const { tools, routeMap, failedBackends } = await buildToolCatalog(connected);
     const active = connected.filter(b => !failedBackends.has(b.name));
 
-    this.clients = new Map(active.map(b => [b.name, createBackendClient(b)]));
+    this.clients = new Map(
+      active.map(b => [
+        b.name,
+        createBackendClient(b, {
+          refresh: () => this.discover().find(candidate => candidate.name === b.name) ?? null,
+        }),
+      ]),
+    );
     this.statuses = this.buildStatuses(candidates, reachable, failedBackends, tools);
     this.connections = await this.collectConnections(active);
 
@@ -132,6 +139,9 @@ export class BackendRegistry {
   private async probeAll(candidates: readonly BackendInfo[]): Promise<Set<BackendName>> {
     const results = await Promise.all(
       candidates.map(async c => {
+        if (c.portMismatch) {
+          return { name: c.name, ok: false };
+        }
         if (getBackendConfig(c.name).requiresAuthToken && !c.accessToken) {
           return { name: c.name, ok: false };
         }
@@ -152,7 +162,7 @@ export class BackendRegistry {
 
       if (!candidate) {
         const parts = [
-          `${cfg.displayName} is not running or its port file is missing.`,
+          `${cfg.displayName} is not running or its discovery files are missing or invalid.`,
           `${launchHint(cfg.name)} and ${cfg.enableAction}, or set ${cfg.envVar}.`,
         ];
         if (cfg.appendStatusHintWhenMissing) {
@@ -165,6 +175,19 @@ export class BackendRegistry {
           status: 'unavailable',
           toolCount: 0,
           hint: parts.join(' '),
+        };
+      }
+      if (candidate.portMismatch) {
+        return {
+          name: cfg.name,
+          port: candidate.port,
+          baseUrl: candidate.baseUrl,
+          status: 'unavailable',
+          toolCount: 0,
+          hint: [
+            `${cfg.displayName} ${cfg.envVar} is set to ${candidate.portMismatch.envPort}, but discovery reports port ${candidate.portMismatch.filePort}.`,
+            `Update or unset ${cfg.envVar} so the MCP client can authenticate to the bridge.`,
+          ].join(' '),
         };
       }
       if (cfg.requiresAuthToken && !candidate.accessToken) {
@@ -188,7 +211,7 @@ export class BackendRegistry {
           status: 'unavailable',
           toolCount: 0,
           hint: [
-            `Port file points to ${candidate.port} but no bridge is responding.`,
+            `Discovery reports port ${candidate.port}, but no bridge is responding.`,
             `${launchHint(cfg.name)}. Once the bridge is running, its tools appear automatically.`,
             cfg.statusHint,
           ].join(' '),

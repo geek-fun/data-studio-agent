@@ -16,7 +16,9 @@ const savedEnv = {
 beforeEach(() => {
   // Clean any leftover env vars
   delete process.env.DOCKIT_MCP_PORT;
+  delete process.env.DOCKIT_MCP_DATA_DIR;
   delete process.env.SQLKIT_MCP_PORT;
+  delete process.env.SQLKIT_MCP_DATA_DIR;
   delete process.env.ANYTERM_MCP_PORT;
   delete process.env.ANYTERM_MCP_DATA_DIR;
   delete process.env.XDG_DATA_HOME;
@@ -94,6 +96,39 @@ describe('discoverBackends', () => {
     ]);
   });
 
+  it('uses the port and token from the same discovery record', async () => {
+    const dir = appDataDir('club.geekfun.dockit');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'mcp-port'), '9120');
+    fs.writeFileSync(path.join(dir, 'mcp-token'), 'a'.repeat(64));
+    const token = 'b'.repeat(64);
+    fs.writeFileSync(path.join(dir, 'mcp-discovery.json'), JSON.stringify({ port: 9440, token }));
+    const { discoverBackends } = await getDiscovery();
+    expect(discoverBackends()).toEqual([
+      { name: 'dockit', baseUrl: 'http://127.0.0.1:9440', port: 9440, accessToken: token },
+    ]);
+
+    process.env.DOCKIT_MCP_PORT = '9120';
+    expect(discoverBackends()).toEqual([
+      {
+        name: 'dockit',
+        baseUrl: 'http://127.0.0.1:9120',
+        port: 9120,
+        portMismatch: { envPort: 9120, filePort: 9440 },
+      },
+    ]);
+  });
+
+  it('treats an invalid discovery record as unavailable', async () => {
+    const dir = appDataDir('club.geekfun.sqlkit');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'mcp-port'), '9121');
+    fs.writeFileSync(path.join(dir, 'mcp-token'), 'a'.repeat(64));
+    fs.writeFileSync(path.join(dir, 'mcp-discovery.json'), JSON.stringify({ port: 9441 }));
+    const { discoverBackends } = await getDiscovery();
+    expect(discoverBackends()).toEqual([]);
+  });
+
   it('rejects a malformed AnyTerm mcp-token while preserving the discovered port', async () => {
     const dir = appDataDir('club.geekfun.anyterm');
     fs.mkdirSync(dir, { recursive: true });
@@ -161,6 +196,67 @@ describe('discoverBackends', () => {
 
     // Cleanup
     fs.rmSync(bundleDir, { recursive: true, force: true });
+  });
+
+  it('loads dockit and sqlkit access tokens from their discovery directories and honors data-dir overrides', async () => {
+    const dockitDir = path.join(testHomeDir, 'custom-dockit');
+    fs.mkdirSync(dockitDir, { recursive: true });
+    fs.writeFileSync(path.join(dockitDir, 'mcp-port'), '9320');
+    fs.writeFileSync(path.join(dockitDir, 'mcp-token'), 'c'.repeat(64));
+    process.env.DOCKIT_MCP_DATA_DIR = dockitDir;
+
+    const sqlkitDir = path.join(testHomeDir, 'custom-sqlkit');
+    fs.mkdirSync(sqlkitDir, { recursive: true });
+    fs.writeFileSync(path.join(sqlkitDir, 'mcp-port'), '9321');
+    fs.writeFileSync(path.join(sqlkitDir, 'mcp-token'), 'd'.repeat(64));
+    process.env.SQLKIT_MCP_DATA_DIR = sqlkitDir;
+
+    const { discoverBackends } = await getDiscovery();
+    expect(discoverBackends()).toEqual([
+      {
+        name: 'dockit',
+        baseUrl: 'http://127.0.0.1:9320',
+        port: 9320,
+        accessToken: 'c'.repeat(64),
+      },
+      {
+        name: 'sqlkit',
+        baseUrl: 'http://127.0.0.1:9321',
+        port: 9321,
+        accessToken: 'd'.repeat(64),
+      },
+    ]);
+  });
+
+  it('withholds mcp-token and records portMismatch when env port disagrees with mcp-port', async () => {
+    const bundleDir = appDataDir('club.geekfun.dockit');
+    fs.mkdirSync(bundleDir, { recursive: true });
+    fs.writeFileSync(path.join(bundleDir, 'mcp-port'), '9988');
+    fs.writeFileSync(path.join(bundleDir, 'mcp-token'), 'e'.repeat(64));
+    process.env.DOCKIT_MCP_PORT = '9120';
+
+    const { discoverBackends } = await getDiscovery();
+    expect(discoverBackends()).toEqual([
+      {
+        name: 'dockit',
+        port: 9120,
+        baseUrl: 'http://127.0.0.1:9120',
+        portMismatch: { envPort: 9120, filePort: 9988 },
+      },
+    ]);
+  });
+
+  it('attaches mcp-token when env port matches mcp-port and withholds it when mcp-port is absent', async () => {
+    const bundleDir = appDataDir('club.geekfun.sqlkit');
+    fs.mkdirSync(bundleDir, { recursive: true });
+    fs.writeFileSync(path.join(bundleDir, 'mcp-token'), 'f'.repeat(64));
+    process.env.SQLKIT_MCP_PORT = '9121';
+
+    const { discoverBackends } = await getDiscovery();
+    expect(discoverBackends()[0].accessToken).toBeUndefined();
+
+    fs.writeFileSync(path.join(bundleDir, 'mcp-port'), '9121');
+    expect(discoverBackends()[0].accessToken).toBe('f'.repeat(64));
   });
 
   it('env var takes precedence over port file', async () => {
@@ -239,15 +335,19 @@ describe('KNOWN_BACKENDS', () => {
     expect(KNOWN_BACKENDS[0]).toMatchObject({
       name: 'dockit',
       envVar: 'DOCKIT_MCP_PORT',
+      dataDirEnvVar: 'DOCKIT_MCP_DATA_DIR',
       defaultPort: 9120,
-      requiresAuthToken: false,
+      requiresAuthToken: true,
+      healthAppName: 'dockit',
       supportsConnections: true,
     });
     expect(KNOWN_BACKENDS[1]).toMatchObject({
       name: 'sqlkit',
       envVar: 'SQLKIT_MCP_PORT',
+      dataDirEnvVar: 'SQLKIT_MCP_DATA_DIR',
       defaultPort: 9121,
-      requiresAuthToken: false,
+      requiresAuthToken: true,
+      healthAppName: 'sqlkit',
       supportsConnections: true,
     });
     expect(KNOWN_BACKENDS[2]).toMatchObject({

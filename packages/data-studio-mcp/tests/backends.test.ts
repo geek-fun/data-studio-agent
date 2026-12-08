@@ -1,4 +1,4 @@
-import { describe, it, expect, afterAll } from 'vitest';
+import { describe, it, expect, afterAll, vi } from 'vitest';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { BridgeHttpError, createBackendClient, probeBackend } from '../src/backends.js';
 
@@ -57,6 +57,9 @@ const startMock = (failTools = false): Promise<number> => {
             }),
           );
         });
+      } else if (req.method === 'GET' && req.url === '/health') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ status: 'ok', app: 'dockit' }));
       } else {
         res.writeHead(404);
         res.end();
@@ -238,6 +241,118 @@ describe('BackendClient', () => {
     expect(targetHit).toBe(false);
   });
 
+  it('checks bridge identity before retrying on a new port with a rotated token', async () => {
+    const oldToken = '1'.repeat(64);
+    const newToken = '2'.repeat(64);
+    const requests: Array<{ path: string | undefined; auth: string | undefined }> = [];
+    const oldPort = await startCustomServer((_req, res) => {
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ status: 401, message: 'Unauthorized' }));
+    });
+    const newPort = await startCustomServer((req, res) => {
+      requests.push({ path: req.url, auth: req.headers.authorization });
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      if (req.url === '/health') {
+        res.end(JSON.stringify({ status: 'ok', app: 'dockit' }));
+        return;
+      }
+      res.end(JSON.stringify({ status: 200, data: { retried: true } }));
+    });
+
+    const client = createBackendClient(
+      {
+        name: 'dockit',
+        port: oldPort,
+        baseUrl: `http://127.0.0.1:${oldPort}`,
+        accessToken: oldToken,
+      },
+      {
+        refresh: () => ({
+          name: 'dockit',
+          port: newPort,
+          baseUrl: `http://127.0.0.1:${newPort}`,
+          accessToken: newToken,
+        }),
+      },
+    );
+
+    const result = await client.invokeTool('es__search', {});
+    expect(result).toEqual({ status: 200, data: { retried: true } });
+    expect(requests).toEqual([
+      { path: '/health', auth: undefined },
+      { path: '/invoke', auth: `Bearer ${newToken}` },
+    ]);
+  });
+
+  it('retries both calls when concurrent requests used the old token', async () => {
+    const info = {
+      name: 'dockit' as const,
+      port: 9120,
+      baseUrl: 'http://127.0.0.1:9120',
+      accessToken: '1'.repeat(64),
+    };
+    const rotated = { ...info, accessToken: '2'.repeat(64) };
+    const unauthorized = () => Response.json({ status: 401 }, { status: 401 });
+    let releaseSecond!: () => void;
+    const secondResponse = new Promise<void>(resolve => {
+      releaseSecond = resolve;
+    });
+    const fetcher = vi
+      .spyOn(globalThis, 'fetch')
+      .mockImplementationOnce(async () => unauthorized())
+      .mockImplementationOnce(async () => {
+        await secondResponse;
+        return unauthorized();
+      })
+      .mockImplementation(async url => {
+        return String(url).endsWith('/health')
+          ? Response.json({ app: 'dockit' })
+          : Response.json({ status: 200 });
+      });
+
+    try {
+      const client = createBackendClient(info, { refresh: () => rotated });
+      const first = client.invokeTool('list_databases', {});
+      const second = client.invokeTool('list_databases', {});
+      const firstResult = await first;
+      releaseSecond();
+      const secondResult = await second;
+
+      expect([firstResult.status, secondResult.status]).toEqual([200, 200]);
+      const invokeTokens = fetcher.mock.calls
+        .filter(([url]) => String(url).endsWith('/invoke'))
+        .map(([, init]) => new Headers(init?.headers).get('Authorization'));
+      expect(invokeTokens).toEqual([
+        `Bearer ${info.accessToken}`,
+        `Bearer ${info.accessToken}`,
+        `Bearer ${rotated.accessToken}`,
+        `Bearer ${rotated.accessToken}`,
+      ]);
+    } finally {
+      releaseSecond();
+      fetcher.mockRestore();
+    }
+  });
+
+  it('returns structured InvokeResult when bridge sends non-JSON 401 error', async () => {
+    const port = await startCustomServer((_req, res) => {
+      res.writeHead(401, 'Unauthorized');
+      res.end();
+    });
+
+    const client = createBackendClient({
+      name: 'sqlkit',
+      port,
+      baseUrl: `http://127.0.0.1:${port}`,
+      accessToken: '3'.repeat(64),
+    });
+
+    await expect(client.invokeTool('sqlkit__execute_query', {})).resolves.toEqual({
+      status: 401,
+      message: 'Unauthorized',
+    });
+  });
+
   it('throws BridgeHttpError with HTTP status when /tools returns 403', async () => {
     const port = await startCustomServer((_req, res) => {
       res.writeHead(403, 'Forbidden');
@@ -264,18 +379,44 @@ describe('BackendClient', () => {
 });
 
 describe('probeBackend', () => {
-  it('returns true for a reachable backend', async () => {
+  it('returns true for a reachable authenticated dockit backend matching /health', async () => {
     const port = await startMock();
     const ok = await probeBackend({
       name: 'dockit',
       port,
       baseUrl: `http://127.0.0.1:${port}`,
+      accessToken: 'a'.repeat(64),
     });
     expect(ok).toBe(true);
   });
 
+  it('returns false for dockit when accessToken is missing or portMismatch is set', async () => {
+    const port = await startMock();
+    expect(
+      await probeBackend({
+        name: 'dockit',
+        port,
+        baseUrl: `http://127.0.0.1:${port}`,
+      }),
+    ).toBe(false);
+    expect(
+      await probeBackend({
+        name: 'dockit',
+        port,
+        baseUrl: `http://127.0.0.1:${port}`,
+        accessToken: 'a'.repeat(64),
+        portMismatch: { envPort: port, filePort: port + 1 },
+      }),
+    ).toBe(false);
+  });
+
   it('returns false for an unreachable backend', async () => {
-    const ok = await probeBackend({ name: 'dockit', port: 1, baseUrl: 'http://127.0.0.1:1' });
+    const ok = await probeBackend({
+      name: 'dockit',
+      port: 1,
+      baseUrl: 'http://127.0.0.1:1',
+      accessToken: 'a'.repeat(64),
+    });
     expect(ok).toBe(false);
   });
 

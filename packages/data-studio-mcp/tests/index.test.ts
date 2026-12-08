@@ -152,9 +152,11 @@ describe('buildServer', () => {
       res.setHeader('Content-Type', 'application/json');
       res.end(
         JSON.stringify(
-          req.url === '/tools'
-            ? { tools: [makeTool('es_search', 'safe')] }
-            : { status: 200, data: 'ok' },
+          req.url === '/health'
+            ? { status: 'ok', app: 'dockit' }
+            : req.url === '/tools'
+              ? { tools: [makeTool('es_search', 'safe')] }
+              : { status: 200, data: 'ok' },
         ),
       );
     });
@@ -163,7 +165,9 @@ describe('buildServer', () => {
     const { port } = bridge.address() as AddressInfo;
     const registry = new BackendRegistry({
       readonly: false,
-      discover: () => [{ name: 'dockit', port, baseUrl: `http://127.0.0.1:${port}` }],
+      discover: () => [
+        { name: 'dockit', port, baseUrl: `http://127.0.0.1:${port}`, accessToken: 'a'.repeat(64) },
+      ],
     });
     const server = buildServer({ getSnapshot: () => registry.snapshot(), readonly: false });
     const originalClientName = identityState.clientName;
@@ -172,12 +176,13 @@ describe('buildServer', () => {
     try {
       await registry.refresh();
       const product = `data-studio-mcp/${SERVER_VERSION}`;
-      expect(requests[0]).toMatchObject({
-        path: '/',
+      const startupTools = requests.find(r => r.path === '/tools');
+      expect(startupTools).toMatchObject({
+        path: '/tools',
         sessionId: expect.any(String),
         client: product,
       });
-      const { sessionId } = requests[0];
+      const sessionId = startupTools?.sessionId;
       const startupRequestCount = requests.length;
 
       const { client } = await connectPair(server, clientName);
@@ -190,7 +195,7 @@ describe('buildServer', () => {
 
       expect(requests.slice(startupRequestCount)).toEqual(
         expect.arrayContaining(
-          ['/', '/tools', '/invoke'].map(path => ({ path, sessionId, client: product + label })),
+          ['/tools', '/invoke'].map(path => ({ path, sessionId, client: product + label })),
         ),
       );
     } finally {
