@@ -1,6 +1,8 @@
 use serde_json::{json, Value};
 
-use super::{ChatFormatter, LlmMessage, StreamDelta, StreamToolCallDelta};
+use crate::reasoning::apply_anthropic_reasoning;
+
+use super::{ChatFormatter, ChatRequestOptions, LlmMessage, StreamDelta, StreamToolCallDelta};
 
 pub struct AnthropicChatFormatter;
 
@@ -40,6 +42,30 @@ impl ChatFormatter for AnthropicChatFormatter {
                 },
                 "assistant" => {
                     let mut content: Vec<Value> = vec![];
+                    if let Some(ref blocks) = msg.thinking_blocks {
+                        for block in blocks {
+                            if block.block_type == "redacted_thinking" {
+                                if let Some(ref data) = block.data {
+                                    content.push(json!({
+                                        "type": "redacted_thinking",
+                                        "data": data,
+                                    }));
+                                }
+                            } else if block.block_type == "thinking" {
+                                if let (Some(ref thinking), Some(ref signature)) =
+                                    (&block.thinking, &block.signature)
+                                {
+                                    if !signature.is_empty() {
+                                        content.push(json!({
+                                            "type": "thinking",
+                                            "thinking": thinking,
+                                            "signature": signature,
+                                        }));
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if !msg.text_content.is_empty() {
                         content.push(json!({"type": "text", "text": msg.text_content}));
                     }
@@ -110,13 +136,34 @@ impl ChatFormatter for AnthropicChatFormatter {
         body
     }
 
+    fn build_request_with_options(
+        &self,
+        model: &str,
+        system_prompt: Option<&str>,
+        messages: &[LlmMessage],
+        tools: Option<&Value>,
+        stream: bool,
+        options: &ChatRequestOptions,
+    ) -> Value {
+        let mut body = self.build_request(model, system_prompt, messages, tools, stream);
+        if let Some(obj) = body.as_object_mut() {
+            apply_anthropic_reasoning(
+                obj,
+                &options.provider,
+                model,
+                options.reasoning_effort,
+                options.max_output_tokens,
+                options.supports_reasoning_override,
+            );
+        }
+        body
+    }
+
     fn parse_chunk(&self, data: &str) -> Result<StreamDelta, String> {
         if data == "[DONE]" {
             return Ok(StreamDelta {
-                content_delta: String::new(),
-                thinking_delta: String::new(),
-                tool_call_deltas: vec![],
                 finish_reason: Some("end_turn".into()),
+                ..StreamDelta::default()
             });
         }
         let raw = data.strip_prefix("data: ").unwrap_or(data);
@@ -125,33 +172,90 @@ impl ChatFormatter for AnthropicChatFormatter {
         match event_type {
             "content_block_delta" => {
                 let delta = v.get("delta").ok_or("no delta")?;
-                let text = delta.get("text").and_then(|t| t.as_str()).unwrap_or("").to_string();
-                Ok(StreamDelta {
-                    content_delta: text,
-                    thinking_delta: String::new(),
-                    tool_call_deltas: vec![],
-                    finish_reason: None,
-                })
+                let delta_type = delta.get("type").and_then(|t| t.as_str()).unwrap_or("");
+                match delta_type {
+                    "thinking_delta" => {
+                        let thinking = delta
+                            .get("thinking")
+                            .and_then(|t| t.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        Ok(StreamDelta { thinking_delta: thinking, ..StreamDelta::default() })
+                    },
+                    "signature_delta" => {
+                        let signature = delta
+                            .get("signature")
+                            .and_then(|t| t.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        Ok(StreamDelta {
+                            thinking_signature_delta: signature,
+                            ..StreamDelta::default()
+                        })
+                    },
+                    "input_json_delta" => {
+                        let partial = delta
+                            .get("partial_json")
+                            .and_then(|p| p.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let idx = v.get("index").and_then(|i| i.as_u64()).unwrap_or(0) as usize;
+                        Ok(StreamDelta {
+                            tool_call_deltas: vec![StreamToolCallDelta {
+                                index: idx,
+                                id: String::new(),
+                                name: String::new(),
+                                arguments_delta: partial,
+                            }],
+                            ..StreamDelta::default()
+                        })
+                    },
+                    _ => {
+                        let text =
+                            delta.get("text").and_then(|t| t.as_str()).unwrap_or("").to_string();
+                        Ok(StreamDelta { content_delta: text, ..StreamDelta::default() })
+                    },
+                }
             },
             "content_block_start" => {
                 let block = v.get("content_block").ok_or("no content_block")?;
-                if block.get("type").and_then(|t| t.as_str()) == Some("tool_use") {
-                    let idx = v.get("index").and_then(|i| i.as_u64()).unwrap_or(0) as usize;
-                    let id = block.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string();
-                    let name = block.get("name").and_then(|x| x.as_str()).unwrap_or("").to_string();
-                    Ok(StreamDelta {
-                        content_delta: String::new(),
-                        thinking_delta: String::new(),
-                        tool_call_deltas: vec![StreamToolCallDelta {
-                            index: idx,
-                            id,
-                            name,
-                            arguments_delta: String::new(),
-                        }],
-                        finish_reason: None,
-                    })
-                } else {
-                    Ok(StreamDelta::default())
+                match block.get("type").and_then(|t| t.as_str()) {
+                    Some("tool_use") => {
+                        let idx = v.get("index").and_then(|i| i.as_u64()).unwrap_or(0) as usize;
+                        let id = block.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                        let name =
+                            block.get("name").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                        Ok(StreamDelta {
+                            tool_call_deltas: vec![StreamToolCallDelta {
+                                index: idx,
+                                id,
+                                name,
+                                arguments_delta: String::new(),
+                            }],
+                            ..StreamDelta::default()
+                        })
+                    },
+                    Some("thinking") => {
+                        let initial = block
+                            .get("thinking")
+                            .and_then(|t| t.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        Ok(StreamDelta {
+                            thinking_delta: initial,
+                            thinking_block_started: true,
+                            ..StreamDelta::default()
+                        })
+                    },
+                    Some("redacted_thinking") => {
+                        let redacted =
+                            block.get("data").and_then(|d| d.as_str()).map(|s| s.to_string());
+                        Ok(StreamDelta {
+                            redacted_thinking_data: redacted,
+                            ..StreamDelta::default()
+                        })
+                    },
+                    _ => Ok(StreamDelta::default()),
                 }
             },
             "input_json_delta" => {
@@ -163,15 +267,13 @@ impl ChatFormatter for AnthropicChatFormatter {
                     .to_string();
                 let idx = v.get("index").and_then(|i| i.as_u64()).unwrap_or(0) as usize;
                 Ok(StreamDelta {
-                    content_delta: String::new(),
-                    thinking_delta: String::new(),
                     tool_call_deltas: vec![StreamToolCallDelta {
                         index: idx,
                         id: String::new(),
                         name: String::new(),
                         arguments_delta: partial,
                     }],
-                    finish_reason: None,
+                    ..StreamDelta::default()
                 })
             },
             "message_delta" => {
@@ -180,19 +282,11 @@ impl ChatFormatter for AnthropicChatFormatter {
                     .and_then(|d| d.get("stop_reason"))
                     .and_then(|s| s.as_str())
                     .map(|s| s.to_string());
-                Ok(StreamDelta {
-                    content_delta: String::new(),
-                    thinking_delta: String::new(),
-                    tool_call_deltas: vec![],
-                    finish_reason: stop,
-                })
+                Ok(StreamDelta { finish_reason: stop, ..StreamDelta::default() })
             },
-            "message_stop" => Ok(StreamDelta {
-                content_delta: String::new(),
-                thinking_delta: String::new(),
-                tool_call_deltas: vec![],
-                finish_reason: Some("end_turn".into()),
-            }),
+            "message_stop" => {
+                Ok(StreamDelta { finish_reason: Some("end_turn".into()), ..StreamDelta::default() })
+            },
             "ping" => Ok(StreamDelta::default()),
             "content_block_stop" => Ok(StreamDelta::default()),
             _ => {
@@ -209,23 +303,42 @@ impl ChatFormatter for AnthropicChatFormatter {
             },
         }
     }
+
+    fn extract_non_streaming_text(&self, payload: &Value) -> String {
+        payload["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|block| block["type"] == "text")
+            .filter_map(|block| block["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::chat_formatter::{LlmMessage, LlmToolCall};
+    use crate::{
+        chat_formatter::{LlmMessage, LlmToolCall, ThinkingBlock},
+        reasoning::ReasoningEffort,
+    };
+
+    fn user_msg(text: &str) -> LlmMessage {
+        LlmMessage {
+            role: "user".into(),
+            text_content: text.into(),
+            tool_calls: None,
+            tool_call_id: None,
+            thinking: None,
+            thinking_blocks: None,
+        }
+    }
 
     #[test]
     fn test_build_request_system_user() {
         let f = AnthropicChatFormatter;
-        let msgs = vec![LlmMessage {
-            role: "user".into(),
-            text_content: "Hello".into(),
-            tool_calls: None,
-            tool_call_id: None,
-            thinking: None,
-        }];
+        let msgs = vec![user_msg("Hello")];
         let body = f.build_request("claude-sonnet-4", Some("Be helpful."), &msgs, None, true);
         assert_eq!(body["model"], "claude-sonnet-4");
         assert_eq!(body["system"], "Be helpful.");
@@ -236,7 +349,7 @@ mod tests {
     }
 
     #[test]
-    fn test_build_request_tool_use() {
+    fn test_build_request_tool_use_with_signed_thinking_replay() {
         let f = AnthropicChatFormatter;
         let msgs = vec![LlmMessage {
             role: "assistant".into(),
@@ -247,16 +360,24 @@ mod tests {
                 arguments: r#"{"city":"Paris"}"#.into(),
             }]),
             tool_call_id: None,
-            thinking: None,
+            thinking: Some("checking weather".into()),
+            thinking_blocks: Some(vec![ThinkingBlock {
+                block_type: "thinking".into(),
+                thinking: Some("checking weather".into()),
+                signature: Some("sig_abc123".into()),
+                data: None,
+            }]),
         }];
         let body = f.build_request("claude-4", None, &msgs, None, true);
         let content = &body["messages"][0]["content"];
-        assert_eq!(content[0]["type"], "text");
-        assert_eq!(content[0]["text"], "Using tool");
-        assert_eq!(content[1]["type"], "tool_use");
-        assert_eq!(content[1]["id"], "tu_1");
-        assert_eq!(content[1]["name"], "get_weather");
-        assert_eq!(content[1]["input"]["city"], "Paris");
+        assert_eq!(content[0]["type"], "thinking");
+        assert_eq!(content[0]["signature"], "sig_abc123");
+        assert_eq!(content[1]["type"], "text");
+        assert_eq!(content[1]["text"], "Using tool");
+        assert_eq!(content[2]["type"], "tool_use");
+        assert_eq!(content[2]["id"], "tu_1");
+        assert_eq!(content[2]["name"], "get_weather");
+        assert_eq!(content[2]["input"]["city"], "Paris");
     }
 
     #[test]
@@ -268,6 +389,7 @@ mod tests {
             tool_calls: None,
             tool_call_id: Some("tu_1".into()),
             thinking: None,
+            thinking_blocks: None,
         }];
         let body = f.build_request("claude-4", None, &msgs, None, true);
         let msg = &body["messages"][0];
@@ -280,13 +402,7 @@ mod tests {
     #[test]
     fn test_build_request_with_tools_param() {
         let f = AnthropicChatFormatter;
-        let msgs = vec![LlmMessage {
-            role: "user".into(),
-            text_content: "Get weather".into(),
-            tool_calls: None,
-            tool_call_id: None,
-            thinking: None,
-        }];
+        let msgs = vec![user_msg("Get weather")];
         let tools = json!([{
             "type": "function",
             "function": { "name": "get_weather", "description": "Get weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}} } }
@@ -300,25 +416,60 @@ mod tests {
     #[test]
     fn test_build_request_no_system() {
         let f = AnthropicChatFormatter;
-        let msgs = vec![LlmMessage {
-            role: "user".into(),
-            text_content: "Hi".into(),
-            tool_calls: None,
-            tool_call_id: None,
-            thinking: None,
-        }];
+        let msgs = vec![user_msg("Hi")];
         let body = f.build_request("claude-4", None, &msgs, None, false);
         assert!(body.get("system").is_none());
         assert_eq!(body["messages"].as_array().unwrap().len(), 1);
     }
 
     #[test]
-    fn test_parse_chunk_content_block_delta() {
+    fn test_build_request_with_options_claude_46_adaptive_max() {
         let f = AnthropicChatFormatter;
-        let data = r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hello"}}"#;
-        let delta = f.parse_chunk(data).unwrap();
-        assert_eq!(delta.content_delta, "Hello");
-        assert!(delta.finish_reason.is_none());
+        let msgs = vec![user_msg("Debug kernel panic")];
+        let opts = ChatRequestOptions {
+            provider: "anthropic".into(),
+            max_output_tokens: None,
+            reasoning_effort: ReasoningEffort::Max,
+            supports_reasoning_override: None,
+        };
+        let body =
+            f.build_request_with_options("claude-sonnet-4-6", None, &msgs, None, true, &opts);
+        assert_eq!(body["thinking"]["type"], "adaptive");
+        assert_eq!(body["output_config"]["effort"], "max");
+    }
+
+    #[test]
+    fn test_parse_chunk_content_block_delta_text_thinking_signature_and_nested_input_json() {
+        let f = AnthropicChatFormatter;
+        let text = f
+            .parse_chunk(
+                r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hello"}}"#,
+            )
+            .unwrap();
+        assert_eq!(text.content_delta, "Hello");
+
+        let thinking = f
+            .parse_chunk(
+                r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"step 1"}}"#,
+            )
+            .unwrap();
+        assert_eq!(thinking.thinking_delta, "step 1");
+
+        let sig = f
+            .parse_chunk(
+                r#"{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig_xyz"}}"#,
+            )
+            .unwrap();
+        assert_eq!(sig.thinking_signature_delta, "sig_xyz");
+
+        let nested_json = f
+            .parse_chunk(
+                r#"{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"cmd\":\"ls\"}"}}"#,
+            )
+            .unwrap();
+        assert_eq!(nested_json.tool_call_deltas.len(), 1);
+        assert_eq!(nested_json.tool_call_deltas[0].index, 1);
+        assert_eq!(nested_json.tool_call_deltas[0].arguments_delta, r#"{"cmd":"ls"}"#);
     }
 
     #[test]

@@ -9,6 +9,7 @@ pub mod loop_runner_support;
 pub mod mcp_bridge_auth;
 pub mod model_registry;
 pub mod provider_adapter;
+pub mod reasoning;
 pub mod token_counter;
 pub mod tool_executor;
 pub mod tools;

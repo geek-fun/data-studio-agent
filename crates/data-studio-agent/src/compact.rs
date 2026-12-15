@@ -8,10 +8,13 @@ use rand::Rng;
 use serde_json::{json, Value};
 
 use crate::{
-    chat_formatter::{AnthropicChatFormatter, ChatFormatter, LlmMessage, OpenAIChatFormatter},
-    common::http_client::create_provider_http_client,
+    chat_formatter::{
+        AnthropicChatFormatter, ChatFormatter, LlmMessage, OpenAIChatFormatter,
+        OpenAIResponsesFormatter,
+    },
+    common::http_client::try_create_provider_http_client,
     model_registry::{apply_overrides, resolve_spec, usable_window, ModelSpec, TokenizerFamily},
-    provider_adapter::{build_headers, get_base_url},
+    provider_adapter::{build_headers, get_base_url, resolve_api_style},
     token_counter::{count_chat_messages, count_tools_tokens, estimate_stored_message},
     traits::{EventEmitter, SessionStore, StoredMessage},
 };
@@ -344,10 +347,14 @@ pub async fn summarize_with_llm(
         .map(|m| json!({"role": m.role, "content": m.content}))
         .collect();
 
-    let anthropic = settings.get("apiCompatibility").and_then(Value::as_str) == Some("anthropic");
+    let api_style = resolve_api_style(settings);
     let openai_formatter = OpenAIChatFormatter::new();
-    let formatter: &dyn ChatFormatter =
-        if anthropic { &AnthropicChatFormatter } else { &openai_formatter };
+    let responses_formatter = OpenAIResponsesFormatter::new();
+    let formatter: &dyn ChatFormatter = match api_style {
+        "anthropic-messages" => &AnthropicChatFormatter,
+        "responses" => &responses_formatter,
+        _ => &openai_formatter,
+    };
     let model = settings.get("model").and_then(|v| v.as_str()).unwrap_or("gpt-4o-mini");
     let user_msg_text = serde_json::to_string(&chat_msgs).unwrap_or_default();
     let llm_messages = vec![LlmMessage {
@@ -356,27 +363,17 @@ pub async fn summarize_with_llm(
         tool_calls: None,
         tool_call_id: None,
         thinking: None,
+        thinking_blocks: None,
     }];
     let body =
         formatter.build_request(model, Some(COMPACT_SYSTEM_PROMPT), &llm_messages, None, false);
 
     let base_url = get_base_url(settings);
     let headers = build_headers(settings)?;
-    let http_client = create_provider_http_client(settings);
+    let http_client = try_create_provider_http_client(settings)?;
     let resp = post_compact(&http_client, &base_url, formatter.chat_path(), headers, body).await?;
     let payload: Value = resp.json().await.map_err(|e| e.to_string())?;
-    let summary = if anthropic {
-        payload["content"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|block| block["type"] == "text")
-            .filter_map(|block| block["text"].as_str())
-            .collect::<Vec<_>>()
-            .join("\n")
-    } else {
-        payload["choices"][0]["message"]["content"].as_str().unwrap_or_default().to_owned()
-    };
+    let summary = formatter.extract_non_streaming_text(&payload);
     let summary = summary.trim().to_owned();
     if summary.is_empty() {
         return Err("LLM returned empty summary".to_string());

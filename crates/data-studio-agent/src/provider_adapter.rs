@@ -1,4 +1,4 @@
-use reqwest::header::{HeaderMap, HeaderValue};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde_json::Value;
 
 // ---------------------------------------------------------------------------
@@ -37,6 +37,18 @@ static LOCAL_ENDPOINT: ApiEndpointConfig = ApiEndpointConfig {
     auth_header_prefix: "",
     models_extractor: local_models_extractor,
 };
+
+const RESERVED_TRANSPORT_HEADERS: &[&str] = &[
+    "host",
+    "content-length",
+    "transfer-encoding",
+    "connection",
+    "keep-alive",
+    "proxy-authorization",
+    "te",
+    "trailer",
+    "upgrade",
+];
 
 fn endpoint_for(api_compatibility: &str) -> &'static ApiEndpointConfig {
     match api_compatibility {
@@ -129,64 +141,168 @@ pub fn get_base_url(settings: &Value) -> String {
     default_base_url(api_compatibility).to_string()
 }
 
+/// Resolve the wire protocol style from settings (`completions`, `responses`,
+/// or `anthropic-messages`), falling back to `apiCompatibility`.
+pub fn resolve_api_style(settings: &Value) -> &'static str {
+    if let Some(style) = settings.get("apiStyle").and_then(Value::as_str) {
+        match style.trim().to_ascii_lowercase().as_str() {
+            "responses" | "openai-responses" => return "responses",
+            "anthropic-messages" | "anthropic" | "messages" => return "anthropic-messages",
+            "completions" | "chat-completions" | "openai-completions" => return "completions",
+            _ => {},
+        }
+    }
+    match settings.get("apiCompatibility").and_then(Value::as_str).unwrap_or("openai-compatible") {
+        "anthropic" => "anthropic-messages",
+        _ => "completions",
+    }
+}
+
+/// Resolve the models listing URL, honoring an explicit `modelsUrl` override
+/// verbatim when configured.
+pub fn resolve_models_url(settings: &Value) -> String {
+    if let Some(explicit) =
+        settings.get("modelsUrl").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
+    {
+        return explicit.to_string();
+    }
+    let normalized_base_url = get_base_url(settings);
+    let api_compatibility =
+        settings.get("apiCompatibility").and_then(Value::as_str).unwrap_or("openai-compatible");
+    if api_compatibility == "local" {
+        get_native_api_url("OLLAMA", &normalized_base_url, "api/tags")
+    } else {
+        format!("{}/models", normalized_base_url.trim_end_matches('/'))
+    }
+}
+
+/// Collect sensitive strings from settings so callers can redact them before
+/// surfacing errors or logs.
+pub fn collect_sensitive_values(settings: &Value) -> Vec<String> {
+    let mut secrets = Vec::new();
+    for key in ["apiKey", "proxyPassword"] {
+        if let Some(val) = settings.get(key).and_then(Value::as_str) {
+            if val.len() >= 4 {
+                secrets.push(val.to_string());
+            }
+        }
+    }
+    if let Some(obj) = settings.get("customHeaders").and_then(Value::as_object) {
+        for value in obj.values().filter_map(Value::as_str) {
+            if value.len() >= 4 {
+                secrets.push(value.to_string());
+            }
+        }
+    }
+    secrets
+}
+
 pub fn build_headers(settings: &Value) -> Result<HeaderMap, String> {
     let api_compatibility =
         settings.get("apiCompatibility").and_then(|v| v.as_str()).unwrap_or("openai-compatible");
+    let api_style = resolve_api_style(settings);
     let api_key = settings.get("apiKey").and_then(|v| v.as_str()).unwrap_or("");
+    let explicit_auth_style = settings.get("authStyle").and_then(Value::as_str);
 
     let config = endpoint_for(api_compatibility);
     let mut headers = HeaderMap::new();
-    if api_compatibility == "anthropic" {
+    let is_anthropic = api_compatibility == "anthropic" || api_style == "anthropic-messages";
+    if is_anthropic {
         headers.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
     }
 
-    if !api_key.is_empty() && !config.auth_header_name.is_empty() {
-        let header_value = if config.auth_header_prefix.is_empty() {
+    let (auth_name, auth_prefix) = match explicit_auth_style.map(|s| s.trim().to_ascii_lowercase())
+    {
+        Some(ref s) if s == "none" => ("", ""),
+        Some(ref s) if s == "bearer" => ("Authorization", "Bearer "),
+        Some(ref s) if s == "api-key" || s == "api_key" => {
+            if is_anthropic {
+                ("x-api-key", "")
+            } else {
+                ("api-key", "")
+            }
+        },
+        _ => (config.auth_header_name, config.auth_header_prefix),
+    };
+
+    if !api_key.is_empty() && !auth_name.is_empty() {
+        let header_value = if auth_prefix.is_empty() {
             api_key.to_string()
         } else {
-            format!("{}{}", config.auth_header_prefix, api_key)
+            format!("{}{}", auth_prefix, api_key)
         };
         let mut value = HeaderValue::from_str(&header_value)
             .map_err(|e| format!("Invalid header value: {}", e))?;
         value.set_sensitive(true);
-        let header_name = reqwest::header::HeaderName::try_from(config.auth_header_name)
-            .map_err(|e| format!("Invalid header name '{}': {}", config.auth_header_name, e))?;
+        let header_name = HeaderName::try_from(auth_name)
+            .map_err(|e| format!("Invalid header name '{}': {}", auth_name, e))?;
         headers.insert(header_name, value);
+    }
+
+    if let Some(custom_map) = settings.get("customHeaders").and_then(Value::as_object) {
+        for (raw_name, raw_val) in custom_map {
+            let trimmed_name = raw_name.trim();
+            if trimmed_name.is_empty() {
+                continue;
+            }
+            let lower = trimmed_name.to_ascii_lowercase();
+            if RESERVED_TRANSPORT_HEADERS.contains(&lower.as_str()) {
+                continue;
+            }
+            let Some(val_str) = raw_val.as_str() else {
+                return Err(format!("Custom header '{}' value must be a string", trimmed_name));
+            };
+            let header_name = HeaderName::try_from(trimmed_name)
+                .map_err(|e| format!("Invalid custom header name '{}': {}", trimmed_name, e))?;
+            let mut header_value = HeaderValue::from_str(val_str).map_err(|e| {
+                format!("Invalid value for custom header '{}': {}", trimmed_name, e)
+            })?;
+            header_value.set_sensitive(true);
+            headers.insert(header_name, header_value);
+        }
     }
 
     Ok(headers)
 }
 
 pub fn map_to_api_compatibility(provider: &str) -> &'static str {
-    match provider {
-        "OLLAMA" => "local",
-        "openai-compatible" | "OPENAI" | "DEEP_SEEK" | "OPENROUTER" | "LM_STUDIO" => {
-            "openai-compatible"
-        },
-        "custom-anthropic" | "anthropic" | "ANTHROPIC" => "anthropic",
-        "local" => "local",
+    match provider.trim().to_ascii_lowercase().as_str() {
+        "ollama" | "local" => "local",
+        "anthropic"
+        | "claude"
+        | "custom-anthropic"
+        | "custom_anthropic"
+        | "anthropic-compatible" => "anthropic",
         _ => "openai-compatible",
     }
 }
 
 pub fn extract_model_ids(api_compatibility: &str, payload: &Value) -> Vec<String> {
-    if api_compatibility == "openai-compatible" {
+    if api_compatibility == "openai-compatible" || api_compatibility == "anthropic" {
         let ids = openai_models_extractor(payload);
         if !ids.is_empty() {
             return ids;
         }
-        return payload
+        let lm_studio = payload
             .get("models")
             .and_then(|models| models.as_array())
             .map(|models| {
                 models
                     .iter()
                     .filter_map(|model| {
-                        model.get("key").and_then(|v| v.as_str()).map(|v| v.to_string())
+                        model
+                            .get("key")
+                            .or_else(|| model.get("id"))
+                            .or_else(|| model.get("name"))
+                            .and_then(|v| v.as_str())
+                            .map(|v| v.to_string())
                     })
-                    .collect()
+                    .collect::<Vec<_>>()
             })
             .unwrap_or_default();
+        if !lm_studio.is_empty() {
+            return lm_studio;
+        }
     }
 
     let config = endpoint_for(api_compatibility);
@@ -314,10 +430,15 @@ mod tests {
     #[test]
     fn test_map_to_api_compatibility() {
         assert_eq!(map_to_api_compatibility("OLLAMA"), "local");
+        assert_eq!(map_to_api_compatibility("ollama"), "local");
         assert_eq!(map_to_api_compatibility("OPENAI"), "openai-compatible");
+        assert_eq!(map_to_api_compatibility("azure-openai"), "openai-compatible");
+        assert_eq!(map_to_api_compatibility("gemini"), "openai-compatible");
         assert_eq!(map_to_api_compatibility("DEEP_SEEK"), "openai-compatible");
         assert_eq!(map_to_api_compatibility("OPENROUTER"), "openai-compatible");
         assert_eq!(map_to_api_compatibility("LM_STUDIO"), "openai-compatible");
+        assert_eq!(map_to_api_compatibility("ANTHROPIC"), "anthropic");
+        assert_eq!(map_to_api_compatibility("custom-anthropic"), "anthropic");
     }
 
     #[test]
@@ -352,6 +473,41 @@ mod tests {
     }
 
     #[test]
+    fn test_build_headers_anthropic_bearer_override() {
+        let headers = build_headers(&json!({
+            "apiCompatibility": "anthropic",
+            "authStyle": "bearer",
+            "apiKey": "corp-bearer-token"
+        }))
+        .unwrap();
+        assert_eq!(headers.get("anthropic-version").unwrap(), "2023-06-01");
+        assert_eq!(headers.get("authorization").unwrap(), "Bearer corp-bearer-token");
+        assert!(headers.get("x-api-key").is_none());
+    }
+
+    #[test]
+    fn test_build_headers_azure_api_key_and_custom_headers_strip_reserved() {
+        let headers = build_headers(&json!({
+            "apiCompatibility": "openai-compatible",
+            "authStyle": "api-key",
+            "apiKey": "az-key-1234",
+            "customHeaders": {
+                "Host": "evil.example.com",
+                "Content-Length": "999",
+                "X-Tenant-Id": "acme-prod"
+            }
+        }))
+        .unwrap();
+        assert_eq!(headers.get("api-key").unwrap(), "az-key-1234");
+        assert!(headers.get("authorization").is_none());
+        assert!(headers.get("host").is_none());
+        assert!(headers.get("content-length").is_none());
+        let tenant = headers.get("x-tenant-id").unwrap();
+        assert_eq!(tenant, "acme-prod");
+        assert!(tenant.is_sensitive());
+    }
+
+    #[test]
     fn test_build_headers_openai_marks_authorization_sensitive() {
         let headers = build_headers(&json!({
             "apiCompatibility": "openai-compatible",
@@ -372,5 +528,15 @@ mod tests {
         }))
         .unwrap();
         assert!(headers.is_empty());
+    }
+
+    #[test]
+    fn test_resolve_models_url_respects_override() {
+        let explicit = resolve_models_url(&json!({
+            "apiCompatibility": "openai-compatible",
+            "baseUrl": "https://gw.corp/v1",
+            "modelsUrl": "https://gw.corp/catalog/models"
+        }));
+        assert_eq!(explicit, "https://gw.corp/catalog/models");
     }
 }

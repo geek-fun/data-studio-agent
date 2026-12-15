@@ -7,7 +7,7 @@
 // instead of Tauri state / window handles, and receive aggregated results.
 // Streaming deltas are accumulated and returned in a single JSON `Value`.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_openai::{
     config::OpenAIConfig,
@@ -18,13 +18,92 @@ use async_openai::{
     Client,
 };
 use futures::StreamExt;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::{
-    common::http_client::{create_provider_http_client, create_provider_http_client_with_timeout},
+    chat_formatter::{
+        AnthropicChatFormatter, ChatFormatter, ChatRequestOptions, LlmMessage, OpenAIChatFormatter,
+        OpenAIResponsesFormatter,
+    },
+    common::http_client::{
+        create_provider_http_client, create_provider_http_client_with_timeout,
+        sanitize_secret_text, try_create_provider_http_client_with_timeout,
+    },
     common::sse::drain_event_blocks,
     provider_adapter,
+    reasoning::ReasoningEffort,
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorCategory {
+    Auth,
+    Tls,
+    Proxy,
+    Timeout,
+    Network,
+    NotFound,
+    RateLimit,
+    Server,
+    InvalidConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectionTestResult {
+    pub valid: bool,
+    pub latency_ms: u64,
+    pub error: Option<String>,
+    pub error_category: Option<ErrorCategory>,
+    pub model_count: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelProbeResult {
+    pub model: String,
+    pub status: String,
+    pub latency_ms: u64,
+    pub error: Option<String>,
+    pub error_category: Option<ErrorCategory>,
+}
+
+fn classify_http_status(status: reqwest::StatusCode) -> ErrorCategory {
+    match status.as_u16() {
+        401 | 403 => ErrorCategory::Auth,
+        404 | 405 => ErrorCategory::NotFound,
+        429 => ErrorCategory::RateLimit,
+        400 | 422 => ErrorCategory::InvalidConfig,
+        500..=599 => ErrorCategory::Server,
+        _ => ErrorCategory::Network,
+    }
+}
+
+fn classify_reqwest_error(err: &reqwest::Error) -> ErrorCategory {
+    if err.is_timeout() {
+        return ErrorCategory::Timeout;
+    }
+    let lower = err.to_string().to_ascii_lowercase();
+    if lower.contains("proxy") || lower.contains("socks") {
+        return ErrorCategory::Proxy;
+    }
+    if lower.contains("certificate")
+        || lower.contains("tls")
+        || lower.contains("ssl")
+        || lower.contains("handshake")
+        || lower.contains("unknownissuer")
+    {
+        return ErrorCategory::Tls;
+    }
+    ErrorCategory::Network
+}
+
+fn sanitize_settings_error(msg: &str, settings: &Value) -> String {
+    let secrets = provider_adapter::collect_sensitive_values(settings);
+    let refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+    sanitize_secret_text(msg, &refs)
+}
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -397,6 +476,282 @@ pub async fn list_llm_models(
     Ok(provider_adapter::extract_model_ids(api_compatibility, &payload))
 }
 
+// ---------------------------------------------------------------------------
+// Enterprise settings-based validation, model discovery & single-model probing
+// ---------------------------------------------------------------------------
+
+/// List models using the full enterprise settings contract (`modelsUrl`,
+/// `authStyle`, `customHeaders`, `proxyMode`/`httpProxy`/`proxyPassword`,
+/// `skipTlsVerify`). Fails closed on invalid manual proxy configs.
+pub async fn list_llm_models_from_settings(settings: &Value) -> Result<Vec<String>, String> {
+    let http_client =
+        try_create_provider_http_client_with_timeout(settings, Some(Duration::from_secs(30)))
+            .map_err(|e| sanitize_settings_error(&e, settings))?;
+    let headers = provider_adapter::build_headers(settings)
+        .map_err(|e| sanitize_settings_error(&e, settings))?;
+    let url = provider_adapter::resolve_models_url(settings);
+    let api_compatibility =
+        settings.get("apiCompatibility").and_then(Value::as_str).unwrap_or("openai-compatible");
+
+    let response =
+        http_client.get(&url).headers(headers).send().await.map_err(|e| {
+            sanitize_settings_error(&format!("Failed to list models: {}", e), settings)
+        })?;
+
+    let status = response.status();
+    if !status.is_success() {
+        let body = response.text().await.unwrap_or_default();
+        return Err(sanitize_settings_error(
+            &format!("Failed to list models: HTTP {} {}", status.as_u16(), body.trim()),
+            settings,
+        ));
+    }
+
+    let payload: Value = response.json().await.map_err(|e| {
+        sanitize_settings_error(&format!("Failed to parse models response: {}", e), settings)
+    })?;
+
+    Ok(provider_adapter::extract_model_ids(api_compatibility, &payload))
+}
+
+/// Validate provider settings and return structured latency, model count, and
+/// categorized errors with full secret redaction.
+pub async fn validate_llm_settings(settings: &Value) -> ConnectionTestResult {
+    let started = Instant::now();
+    let http_client =
+        match try_create_provider_http_client_with_timeout(settings, Some(Duration::from_secs(15)))
+        {
+            Ok(c) => c,
+            Err(e) => {
+                let category = if e.to_ascii_lowercase().contains("proxy") {
+                    ErrorCategory::Proxy
+                } else {
+                    ErrorCategory::InvalidConfig
+                };
+                return ConnectionTestResult {
+                    valid: false,
+                    latency_ms: started.elapsed().as_millis() as u64,
+                    error: Some(sanitize_settings_error(&e, settings)),
+                    error_category: Some(category),
+                    model_count: None,
+                };
+            },
+        };
+
+    let headers = match provider_adapter::build_headers(settings) {
+        Ok(h) => h,
+        Err(e) => {
+            return ConnectionTestResult {
+                valid: false,
+                latency_ms: started.elapsed().as_millis() as u64,
+                error: Some(sanitize_settings_error(&e, settings)),
+                error_category: Some(ErrorCategory::InvalidConfig),
+                model_count: None,
+            };
+        },
+    };
+
+    let url = provider_adapter::resolve_models_url(settings);
+    let api_compatibility =
+        settings.get("apiCompatibility").and_then(Value::as_str).unwrap_or("openai-compatible");
+
+    let response = match http_client.get(&url).headers(headers).send().await {
+        Ok(r) => r,
+        Err(e) => {
+            let category = classify_reqwest_error(&e);
+            return ConnectionTestResult {
+                valid: false,
+                latency_ms: started.elapsed().as_millis() as u64,
+                error: Some(sanitize_settings_error(&e.to_string(), settings)),
+                error_category: Some(category),
+                model_count: None,
+            };
+        },
+    };
+
+    let status = response.status();
+    if status.is_success() {
+        let model_count =
+            response.json::<Value>().await.ok().map(|payload| {
+                provider_adapter::extract_model_ids(api_compatibility, &payload).len()
+            });
+        return ConnectionTestResult {
+            valid: true,
+            latency_ms: started.elapsed().as_millis() as u64,
+            error: None,
+            error_category: None,
+            model_count,
+        };
+    }
+
+    // Some gateways (e.g. Azure deployment URLs or minimal proxies) do not expose /models.
+    // When a model is configured and /models returns 404/405, verify via a lightweight probe.
+    if matches!(status.as_u16(), 404 | 405) {
+        if let Some(model) =
+            settings.get("model").and_then(Value::as_str).map(str::trim).filter(|m| !m.is_empty())
+        {
+            let probe = probe_llm_model(settings, model, 10_000).await;
+            if probe.status == "ok" {
+                return ConnectionTestResult {
+                    valid: true,
+                    latency_ms: started.elapsed().as_millis() as u64,
+                    error: None,
+                    error_category: None,
+                    model_count: None,
+                };
+            }
+            return ConnectionTestResult {
+                valid: false,
+                latency_ms: started.elapsed().as_millis() as u64,
+                error: probe.error,
+                error_category: probe.error_category,
+                model_count: None,
+            };
+        }
+    }
+
+    let body = response.text().await.unwrap_or_default();
+    let snippet = body.trim().chars().take(240).collect::<String>();
+    let message = if snippet.is_empty() {
+        format!("HTTP {}", status.as_u16())
+    } else {
+        format!("HTTP {}: {}", status.as_u16(), snippet)
+    };
+    ConnectionTestResult {
+        valid: false,
+        latency_ms: started.elapsed().as_millis() as u64,
+        error: Some(sanitize_settings_error(&message, settings)),
+        error_category: Some(classify_http_status(status)),
+        model_count: None,
+    }
+}
+
+/// Send a minimal non-streaming probe request for a single model using the
+/// resolved wire protocol (`completions`, `responses`, or `anthropic-messages`).
+pub async fn probe_llm_model(settings: &Value, model: &str, timeout_ms: u64) -> ModelProbeResult {
+    let started = Instant::now();
+    let trimmed_model = model.trim();
+    if trimmed_model.is_empty() {
+        return ModelProbeResult {
+            model: model.to_string(),
+            status: "failed".into(),
+            latency_ms: 0,
+            error: Some("Model name is required".into()),
+            error_category: Some(ErrorCategory::InvalidConfig),
+        };
+    }
+
+    let timeout = Duration::from_millis(timeout_ms.clamp(1_000, 60_000));
+    let http_client = match try_create_provider_http_client_with_timeout(settings, Some(timeout)) {
+        Ok(c) => c,
+        Err(e) => {
+            let category = if e.to_ascii_lowercase().contains("proxy") {
+                ErrorCategory::Proxy
+            } else {
+                ErrorCategory::InvalidConfig
+            };
+            return ModelProbeResult {
+                model: trimmed_model.to_string(),
+                status: "failed".into(),
+                latency_ms: started.elapsed().as_millis() as u64,
+                error: Some(sanitize_settings_error(&e, settings)),
+                error_category: Some(category),
+            };
+        },
+    };
+
+    let headers = match provider_adapter::build_headers(settings) {
+        Ok(h) => h,
+        Err(e) => {
+            return ModelProbeResult {
+                model: trimmed_model.to_string(),
+                status: "failed".into(),
+                latency_ms: started.elapsed().as_millis() as u64,
+                error: Some(sanitize_settings_error(&e, settings)),
+                error_category: Some(ErrorCategory::InvalidConfig),
+            };
+        },
+    };
+
+    let api_style = provider_adapter::resolve_api_style(settings);
+    let openai_formatter = OpenAIChatFormatter::new();
+    let responses_formatter = OpenAIResponsesFormatter::new();
+    let formatter: &dyn ChatFormatter = match api_style {
+        "anthropic-messages" => &AnthropicChatFormatter,
+        "responses" => &responses_formatter,
+        _ => &openai_formatter,
+    };
+
+    let probe_messages = vec![LlmMessage {
+        role: "user".into(),
+        text_content: "Reply with ok.".into(),
+        tool_calls: None,
+        tool_call_id: None,
+        thinking: None,
+        thinking_blocks: None,
+    }];
+    let options = ChatRequestOptions {
+        provider: settings.get("provider").and_then(Value::as_str).unwrap_or_default().to_string(),
+        max_output_tokens: Some(16),
+        reasoning_effort: ReasoningEffort::Auto,
+        supports_reasoning_override: None,
+    };
+    let body = formatter.build_request_with_options(
+        trimmed_model,
+        None,
+        &probe_messages,
+        None,
+        false,
+        &options,
+    );
+    let url = format!(
+        "{}{}",
+        provider_adapter::get_base_url(settings).trim_end_matches('/'),
+        formatter.chat_path()
+    );
+
+    let response = match http_client.post(&url).headers(headers).json(&body).send().await {
+        Ok(r) => r,
+        Err(e) => {
+            let category = classify_reqwest_error(&e);
+            let status = if category == ErrorCategory::Timeout { "timeout" } else { "failed" };
+            return ModelProbeResult {
+                model: trimmed_model.to_string(),
+                status: status.into(),
+                latency_ms: started.elapsed().as_millis() as u64,
+                error: Some(sanitize_settings_error(&e.to_string(), settings)),
+                error_category: Some(category),
+            };
+        },
+    };
+
+    let status = response.status();
+    if status.is_success() {
+        return ModelProbeResult {
+            model: trimmed_model.to_string(),
+            status: "ok".into(),
+            latency_ms: started.elapsed().as_millis() as u64,
+            error: None,
+            error_category: None,
+        };
+    }
+
+    let body_text = response.text().await.unwrap_or_default();
+    let snippet = body_text.trim().chars().take(240).collect::<String>();
+    let message = if snippet.is_empty() {
+        format!("HTTP {}", status.as_u16())
+    } else {
+        format!("HTTP {}: {}", status.as_u16(), snippet)
+    };
+    ModelProbeResult {
+        model: trimmed_model.to_string(),
+        status: "failed".into(),
+        latency_ms: started.elapsed().as_millis() as u64,
+        error: Some(sanitize_settings_error(&message, settings)),
+        error_category: Some(classify_http_status(status)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -499,6 +854,93 @@ mod tests {
         assert!(err.contains("307"), "unexpected error: {err}");
         target.set_nonblocking(true).unwrap();
         assert_eq!(target.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn validate_llm_settings_reports_models_and_redacts_secrets() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut lines = BufReader::new(&stream).lines();
+            let req = lines.next().unwrap().unwrap();
+            assert!(req.starts_with("GET /custom-models "));
+            let headers: Vec<String> =
+                lines.map(Result::unwrap).take_while(|l| !l.is_empty()).collect();
+            assert!(headers.iter().any(|h| h.eq_ignore_ascii_case("x-tenant: enterprise-1")));
+            let body = r#"{"data":[{"id":"gpt-5.4"},{"id":"glm-5.3-flash"}]}"#;
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .unwrap();
+        });
+
+        let settings = json!({
+            "apiCompatibility": "openai-compatible",
+            "baseUrl": format!("http://{address}/v1"),
+            "modelsUrl": format!("http://{address}/custom-models"),
+            "apiKey": "sk-supersecret-1234",
+            "customHeaders": { "X-Tenant": "enterprise-1" },
+            "proxyMode": "none"
+        });
+        let result = validate_llm_settings(&settings).await;
+        assert!(result.valid);
+        assert_eq!(result.model_count, Some(2));
+        assert!(result.error.is_none());
+        server.join().unwrap();
+
+        let bad_proxy = validate_llm_settings(&json!({
+            "apiCompatibility": "openai-compatible",
+            "baseUrl": "https://api.openai.com/v1",
+            "proxyMode": "manual",
+            "httpProxy": "ftp://user:my-secret-pw@proxy.corp:21",
+            "proxyPassword": "my-secret-pw"
+        }))
+        .await;
+        assert!(!bad_proxy.valid);
+        assert_eq!(bad_proxy.error_category, Some(ErrorCategory::Proxy));
+        let err = bad_proxy.error.unwrap();
+        assert!(!err.contains("my-secret-pw"));
+    }
+
+    #[tokio::test]
+    async fn probe_llm_model_uses_responses_path_when_configured() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut lines = BufReader::new(&stream).lines();
+            let req = lines.next().unwrap().unwrap();
+            assert!(req.starts_with("POST /v1/responses "));
+            for line in lines {
+                if line.unwrap().is_empty() {
+                    break;
+                }
+            }
+            let body = r#"{"output_text":"ok"}"#;
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .unwrap();
+        });
+
+        let settings = json!({
+            "apiCompatibility": "openai-compatible",
+            "apiStyle": "responses",
+            "baseUrl": format!("http://{address}/v1"),
+            "apiKey": "sk-test",
+            "proxyMode": "none"
+        });
+        let probe = probe_llm_model(&settings, "gpt-5.4", 5_000).await;
+        assert_eq!(probe.status, "ok");
+        assert!(probe.error.is_none());
         server.join().unwrap();
     }
 }

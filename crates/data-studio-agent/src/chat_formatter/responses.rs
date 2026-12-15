@@ -1,0 +1,356 @@
+use serde_json::{json, Value};
+
+use crate::reasoning::apply_openai_reasoning;
+
+use super::{ChatFormatter, ChatRequestOptions, LlmMessage, StreamDelta, StreamToolCallDelta};
+
+/// OpenAI Responses API (`/responses`) formatter supporting streaming text,
+/// reasoning summary/text deltas, function tool calls, and non-streaming text
+/// extraction for compaction and model probing.
+#[derive(Default)]
+pub struct OpenAIResponsesFormatter;
+
+impl OpenAIResponsesFormatter {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl ChatFormatter for OpenAIResponsesFormatter {
+    fn chat_path(&self) -> &str {
+        "/responses"
+    }
+
+    fn build_request(
+        &self,
+        model: &str,
+        system_prompt: Option<&str>,
+        messages: &[LlmMessage],
+        tools: Option<&Value>,
+        stream: bool,
+    ) -> Value {
+        let mut instructions_parts: Vec<String> = Vec::new();
+        if let Some(sys) = system_prompt {
+            if !sys.is_empty() {
+                instructions_parts.push(sys.to_string());
+            }
+        }
+
+        let mut input_items: Vec<Value> = Vec::new();
+        for msg in messages {
+            match msg.role.as_str() {
+                "system" => {
+                    if !msg.text_content.is_empty() {
+                        instructions_parts.push(msg.text_content.clone());
+                    }
+                },
+                "user" => {
+                    input_items.push(json!({
+                        "type": "message",
+                        "role": "user",
+                        "content": msg.text_content,
+                    }));
+                },
+                "assistant" => {
+                    if !msg.text_content.is_empty() {
+                        input_items.push(json!({
+                            "type": "message",
+                            "role": "assistant",
+                            "content": msg.text_content,
+                        }));
+                    }
+                    if let Some(ref calls) = msg.tool_calls {
+                        for tc in calls {
+                            input_items.push(json!({
+                                "type": "function_call",
+                                "call_id": tc.id,
+                                "name": tc.name,
+                                "arguments": tc.arguments,
+                            }));
+                        }
+                    }
+                },
+                "tool" => {
+                    input_items.push(json!({
+                        "type": "function_call_output",
+                        "call_id": msg.tool_call_id.clone().unwrap_or_default(),
+                        "output": msg.text_content,
+                    }));
+                },
+                other => {
+                    input_items.push(json!({
+                        "type": "message",
+                        "role": other,
+                        "content": msg.text_content,
+                    }));
+                },
+            }
+        }
+
+        let mut body = json!({
+            "model": model,
+            "input": input_items,
+            "stream": stream,
+        });
+
+        let instructions = instructions_parts.join("\n");
+        if !instructions.is_empty() {
+            body["instructions"] = Value::String(instructions);
+        }
+
+        if let Some(t) = tools {
+            if let Some(arr) = t.as_array() {
+                let formatted: Vec<Value> = arr
+                    .iter()
+                    .filter_map(|tool| {
+                        let f = tool.get("function")?;
+                        Some(json!({
+                            "type": "function",
+                            "name": f.get("name")?.as_str()?,
+                            "description": f.get("description").and_then(Value::as_str).unwrap_or(""),
+                            "parameters": f.get("parameters").cloned().unwrap_or_else(|| json!({"type": "object", "properties": {}})),
+                        }))
+                    })
+                    .collect();
+                if !formatted.is_empty() {
+                    body["tools"] = Value::Array(formatted);
+                }
+            }
+        }
+
+        body
+    }
+
+    fn build_request_with_options(
+        &self,
+        model: &str,
+        system_prompt: Option<&str>,
+        messages: &[LlmMessage],
+        tools: Option<&Value>,
+        stream: bool,
+        options: &ChatRequestOptions,
+    ) -> Value {
+        let mut body = self.build_request(model, system_prompt, messages, tools, stream);
+        if let Some(obj) = body.as_object_mut() {
+            if let Some(tokens) = options.max_output_tokens {
+                if tokens > 0 {
+                    obj.insert("max_output_tokens".to_string(), json!(tokens));
+                }
+            }
+            apply_openai_reasoning(
+                obj,
+                &options.provider,
+                model,
+                options.reasoning_effort,
+                true,
+                options.supports_reasoning_override,
+            );
+        }
+        body
+    }
+
+    fn parse_chunk(&self, data: &str) -> Result<StreamDelta, String> {
+        if data == "[DONE]" {
+            return Ok(StreamDelta {
+                finish_reason: Some("stop".into()),
+                ..StreamDelta::default()
+            });
+        }
+        let raw = data.strip_prefix("data: ").unwrap_or(data);
+        let v: Value = serde_json::from_str(raw).map_err(|e| format!("JSON parse error: {}", e))?;
+        let event_type = v.get("type").and_then(Value::as_str).unwrap_or("");
+
+        match event_type {
+            "response.output_text.delta" => {
+                let text = v.get("delta").and_then(Value::as_str).unwrap_or("").to_string();
+                Ok(StreamDelta { content_delta: text, ..StreamDelta::default() })
+            },
+            "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
+                let thinking = v.get("delta").and_then(Value::as_str).unwrap_or("").to_string();
+                Ok(StreamDelta { thinking_delta: thinking, ..StreamDelta::default() })
+            },
+            "response.output_item.added" => {
+                let Some(item) = v.get("item") else {
+                    return Ok(StreamDelta::default());
+                };
+                if item.get("type").and_then(Value::as_str) == Some("function_call") {
+                    let index = v.get("output_index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                    let id = item
+                        .get("call_id")
+                        .or_else(|| item.get("id"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let name = item.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+                    let args =
+                        item.get("arguments").and_then(Value::as_str).unwrap_or("").to_string();
+                    Ok(StreamDelta {
+                        tool_call_deltas: vec![StreamToolCallDelta {
+                            index,
+                            id,
+                            name,
+                            arguments_delta: args,
+                        }],
+                        ..StreamDelta::default()
+                    })
+                } else {
+                    Ok(StreamDelta::default())
+                }
+            },
+            "response.function_call_arguments.delta" => {
+                let index = v.get("output_index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                let partial = v.get("delta").and_then(Value::as_str).unwrap_or("").to_string();
+                Ok(StreamDelta {
+                    tool_call_deltas: vec![StreamToolCallDelta {
+                        index,
+                        id: String::new(),
+                        name: String::new(),
+                        arguments_delta: partial,
+                    }],
+                    ..StreamDelta::default()
+                })
+            },
+            "response.completed" => {
+                Ok(StreamDelta { finish_reason: Some("stop".into()), ..StreamDelta::default() })
+            },
+            "response.incomplete" => {
+                Ok(StreamDelta { finish_reason: Some("length".into()), ..StreamDelta::default() })
+            },
+            "response.failed" | "error" => {
+                let msg = v
+                    .get("response")
+                    .and_then(|r| r.get("error"))
+                    .or_else(|| v.get("error"))
+                    .and_then(|e| e.get("message"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("Unknown Responses API error");
+                Err(format!("OpenAI Responses error: {}", msg))
+            },
+            _ => Ok(StreamDelta::default()),
+        }
+    }
+
+    fn extract_non_streaming_text(&self, payload: &Value) -> String {
+        if let Some(direct) = payload.get("output_text").and_then(Value::as_str) {
+            if !direct.trim().is_empty() {
+                return direct.to_string();
+            }
+        }
+        payload
+            .get("output")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|item| item.get("content").and_then(Value::as_array))
+            .flatten()
+            .filter(|part| {
+                matches!(part.get("type").and_then(Value::as_str), Some("output_text" | "text"))
+            })
+            .filter_map(|part| part.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{chat_formatter::LlmToolCall, reasoning::ReasoningEffort};
+
+    #[test]
+    fn builds_responses_request_with_reasoning_and_tools() {
+        let f = OpenAIResponsesFormatter::new();
+        let msgs = vec![
+            LlmMessage {
+                role: "user".into(),
+                text_content: "Check disk space".into(),
+                tool_calls: None,
+                tool_call_id: None,
+                thinking: None,
+                thinking_blocks: None,
+            },
+            LlmMessage {
+                role: "assistant".into(),
+                text_content: "".into(),
+                tool_calls: Some(vec![LlmToolCall {
+                    id: "call_1".into(),
+                    name: "read_terminal".into(),
+                    arguments: r#"{"lines":40}"#.into(),
+                }]),
+                tool_call_id: None,
+                thinking: None,
+                thinking_blocks: None,
+            },
+            LlmMessage {
+                role: "tool".into(),
+                text_content: "50% used".into(),
+                tool_calls: None,
+                tool_call_id: Some("call_1".into()),
+                thinking: None,
+                thinking_blocks: None,
+            },
+        ];
+        let tools = json!([{
+            "type": "function",
+            "function": { "name": "read_terminal", "description": "Read", "parameters": { "type": "object" } }
+        }]);
+        let opts = ChatRequestOptions {
+            provider: "openai".into(),
+            max_output_tokens: Some(2048),
+            reasoning_effort: ReasoningEffort::Max,
+            supports_reasoning_override: None,
+        };
+        let body = f.build_request_with_options(
+            "gpt-5.4",
+            Some("Be concise"),
+            &msgs,
+            Some(&tools),
+            true,
+            &opts,
+        );
+        assert_eq!(body["instructions"], "Be concise");
+        assert_eq!(body["max_output_tokens"], 2048);
+        assert_eq!(body["reasoning"]["effort"], "xhigh");
+        assert_eq!(body["input"][1]["type"], "function_call");
+        assert_eq!(body["input"][2]["type"], "function_call_output");
+        assert_eq!(body["tools"][0]["name"], "read_terminal");
+    }
+
+    #[test]
+    fn parses_responses_sse_events() {
+        let f = OpenAIResponsesFormatter::new();
+        let text =
+            f.parse_chunk(r#"{"type":"response.output_text.delta","delta":"Hello"}"#).unwrap();
+        assert_eq!(text.content_delta, "Hello");
+
+        let thought = f
+            .parse_chunk(
+                r#"{"type":"response.reasoning_summary_text.delta","delta":"Thinking..."}"#,
+            )
+            .unwrap();
+        assert_eq!(thought.thinking_delta, "Thinking...");
+
+        let added = f
+            .parse_chunk(r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"fc_1","name":"run_cmd","arguments":""}}"#)
+            .unwrap();
+        assert_eq!(added.tool_call_deltas[0].id, "fc_1");
+        assert_eq!(added.tool_call_deltas[0].name, "run_cmd");
+
+        let args = f
+            .parse_chunk(r#"{"type":"response.function_call_arguments.delta","output_index":0,"delta":"{\"a\":1}"}"#)
+            .unwrap();
+        assert_eq!(args.tool_call_deltas[0].arguments_delta, r#"{"a":1}"#);
+    }
+
+    #[test]
+    fn extracts_non_streaming_text_from_output_array() {
+        let f = OpenAIResponsesFormatter::new();
+        let payload = json!({
+            "output": [
+                {"type": "reasoning", "summary": []},
+                {"type": "message", "content": [{"type": "output_text", "text": "Summary line"}]}
+            ]
+        });
+        assert_eq!(f.extract_non_streaming_text(&payload), "Summary line");
+    }
+}
