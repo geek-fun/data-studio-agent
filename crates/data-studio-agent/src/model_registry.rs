@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+use crate::reasoning::normalize_model_id;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TokenizerFamily {
     OpenAiCl100k,
@@ -28,33 +30,61 @@ const DEFAULT_GENERIC_WINDOW: usize = 32_768;
 const DEFAULT_GENERIC_RESERVE: usize = 4_096;
 
 const OPENAI_MODELS: &[(&str, usize, usize, TokenizerFamily)] = &[
-    ("gpt-4o", 128_000, DEFAULT_OPENAI_RESERVE, TokenizerFamily::OpenAiO200k),
-    ("gpt-4o-mini", 128_000, DEFAULT_OPENAI_RESERVE, TokenizerFamily::OpenAiO200k),
+    ("gpt-5", 400_000, 32_000, TokenizerFamily::OpenAiO200k),
+    ("o4", 200_000, 32_000, TokenizerFamily::OpenAiO200k),
+    ("o3", 200_000, 32_000, TokenizerFamily::OpenAiO200k),
+    ("o1-mini", 128_000, DEFAULT_OPENAI_RESERVE, TokenizerFamily::OpenAiO200k),
+    ("o1", 200_000, 32_000, TokenizerFamily::OpenAiO200k),
     ("gpt-4.1", 1_047_576, 32_000, TokenizerFamily::OpenAiO200k),
-    ("gpt-4.1-mini", 1_047_576, 32_000, TokenizerFamily::OpenAiO200k),
-    ("gpt-4.1-nano", 1_047_576, 32_000, TokenizerFamily::OpenAiO200k),
+    ("gpt-4o", 128_000, DEFAULT_OPENAI_RESERVE, TokenizerFamily::OpenAiO200k),
     ("gpt-4-turbo", 128_000, DEFAULT_OPENAI_RESERVE, TokenizerFamily::OpenAiCl100k),
     ("gpt-4", 8_192, 4_096, TokenizerFamily::OpenAiCl100k),
     ("gpt-3.5-turbo", 16_385, 4_096, TokenizerFamily::OpenAiCl100k),
-    ("o1", 200_000, 32_000, TokenizerFamily::OpenAiO200k),
-    ("o1-mini", 128_000, DEFAULT_OPENAI_RESERVE, TokenizerFamily::OpenAiO200k),
-    ("o3", 200_000, 32_000, TokenizerFamily::OpenAiO200k),
-    ("o3-mini", 200_000, 32_000, TokenizerFamily::OpenAiO200k),
 ];
 
 const ANTHROPIC_MODELS: &[(&str, usize, usize)] = &[
+    ("claude-opus-4-6", 200_000, 32_000),
+    ("claude-sonnet-4-6", 200_000, 32_000),
     ("claude-sonnet-4-5", 200_000, DEFAULT_ANTHROPIC_RESERVE),
+    ("claude-opus-4-5", 200_000, DEFAULT_ANTHROPIC_RESERVE),
+    ("claude-haiku-4-5", 200_000, DEFAULT_ANTHROPIC_RESERVE),
     ("claude-sonnet-4", 200_000, DEFAULT_ANTHROPIC_RESERVE),
     ("claude-opus-4", 200_000, DEFAULT_ANTHROPIC_RESERVE),
+    ("claude-3-7-sonnet", 200_000, DEFAULT_ANTHROPIC_RESERVE),
     ("claude-3-5-sonnet", 200_000, DEFAULT_ANTHROPIC_RESERVE),
     ("claude-3-5-haiku", 200_000, DEFAULT_ANTHROPIC_RESERVE),
     ("claude-3-opus", 200_000, DEFAULT_ANTHROPIC_RESERVE),
 ];
 
 const DEEPSEEK_MODELS: &[(&str, usize, usize)] = &[
+    ("deepseek-v4", 128_000, 16_000),
+    ("deepseek-v3", 128_000, DEFAULT_DEEPSEEK_RESERVE),
+    ("deepseek-r1", 128_000, 16_000),
     ("deepseek-chat", 128_000, DEFAULT_DEEPSEEK_RESERVE),
-    ("deepseek-reasoner", 128_000, DEFAULT_DEEPSEEK_RESERVE),
+    ("deepseek-reasoner", 128_000, 16_000),
     ("deepseek-coder", 128_000, DEFAULT_DEEPSEEK_RESERVE),
+];
+
+const OTHER_MODELS: &[(&str, usize, usize, TokenizerFamily)] = &[
+    ("gemini-4", 1_048_576, 32_000, TokenizerFamily::Generic),
+    ("gemini-3", 1_048_576, 32_000, TokenizerFamily::Generic),
+    ("gemini-2.5", 1_048_576, 32_000, TokenizerFamily::Generic),
+    ("gemini-2.0", 1_048_576, 8_192, TokenizerFamily::Generic),
+    ("gemini-1.5", 1_048_576, 8_192, TokenizerFamily::Generic),
+    ("qwen3", 131_072, 16_000, TokenizerFamily::Generic),
+    ("qwen2.5", 131_072, 8_192, TokenizerFamily::Generic),
+    ("qwq", 131_072, 16_000, TokenizerFamily::Generic),
+    ("kimi-k3", 256_000, 32_000, TokenizerFamily::Generic),
+    ("kimi-k2", 131_072, 16_000, TokenizerFamily::Generic),
+    ("k3", 256_000, 32_000, TokenizerFamily::Generic),
+    ("glm-5", 200_000, 32_000, TokenizerFamily::Generic),
+    ("glm-4", 128_000, 16_000, TokenizerFamily::Generic),
+    ("minimax-m3", 200_000, 32_000, TokenizerFamily::Generic),
+    ("minimax", 128_000, 16_000, TokenizerFamily::Generic),
+    ("grok-4", 256_000, 32_000, TokenizerFamily::Generic),
+    ("grok-3", 131_072, 16_000, TokenizerFamily::Generic),
+    ("mistral", 128_000, 8_192, TokenizerFamily::Generic),
+    ("codestral", 256_000, 8_192, TokenizerFamily::Generic),
 ];
 
 fn matches_prefix(id: &str, prefix: &str) -> bool {
@@ -62,8 +92,13 @@ fn matches_prefix(id: &str, prefix: &str) -> bool {
 }
 
 pub fn resolve_spec(provider: &str, model_id: &str) -> ModelSpec {
-    let lower = model_id.to_lowercase();
-    if provider == "DEEP_SEEK" || lower.starts_with("deepseek") {
+    let lower = normalize_model_id(model_id);
+    let provider_lower = provider.trim().to_ascii_lowercase();
+
+    if provider_lower == "deep_seek"
+        || provider_lower == "deepseek"
+        || lower.starts_with("deepseek")
+    {
         for (id, ctx, reserve) in DEEPSEEK_MODELS {
             if matches_prefix(&lower, id) {
                 return ModelSpec {
@@ -82,7 +117,7 @@ pub fn resolve_spec(provider: &str, model_id: &str) -> ModelSpec {
         };
     }
 
-    if provider == "anthropic" || lower.starts_with("claude") {
+    if provider_lower == "anthropic" || provider_lower == "claude" || lower.starts_with("claude") {
         for (id, ctx, reserve) in ANTHROPIC_MODELS {
             if matches_prefix(&lower, id) {
                 return ModelSpec {
@@ -101,7 +136,8 @@ pub fn resolve_spec(provider: &str, model_id: &str) -> ModelSpec {
         };
     }
 
-    if provider == "OLLAMA" || provider == "LM_STUDIO" {
+    if provider_lower == "ollama" || provider_lower == "lm_studio" || provider_lower == "lm-studio"
+    {
         return ModelSpec {
             model_id: model_id.to_string(),
             context_window: DEFAULT_OLLAMA_WINDOW,
@@ -111,6 +147,17 @@ pub fn resolve_spec(provider: &str, model_id: &str) -> ModelSpec {
     }
 
     for (id, ctx, reserve, tk) in OPENAI_MODELS {
+        if matches_prefix(&lower, id) {
+            return ModelSpec {
+                model_id: model_id.to_string(),
+                context_window: *ctx,
+                output_reserve: *reserve,
+                tokenizer: *tk,
+            };
+        }
+    }
+
+    for (id, ctx, reserve, tk) in OTHER_MODELS {
         if matches_prefix(&lower, id) {
             return ModelSpec {
                 model_id: model_id.to_string(),

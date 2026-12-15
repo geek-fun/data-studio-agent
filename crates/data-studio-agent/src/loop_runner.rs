@@ -22,9 +22,10 @@ use tokio::sync::oneshot;
 
 use crate::{
     chat_formatter::{
-        AnthropicChatFormatter, ChatFormatter, LlmMessage, LlmToolCall, OpenAIChatFormatter,
+        AnthropicChatFormatter, ChatFormatter, ChatRequestOptions, LlmMessage, LlmToolCall,
+        OpenAIChatFormatter, OpenAIResponsesFormatter, ThinkingBlock,
     },
-    common::http_client::create_provider_http_client,
+    common::http_client::{sanitize_secret_text, try_create_provider_http_client},
     common::sse::drain_event_blocks,
     compact::{
         count_projected_tokens, evaluate, filter_to_post_boundary, resolve_model_spec_for_session,
@@ -32,7 +33,7 @@ use crate::{
     },
     conversation::prepare_for_llm,
     loop_runner_support::new_id,
-    provider_adapter::{build_headers, get_base_url},
+    provider_adapter::{build_headers, collect_sensitive_values, get_base_url, resolve_api_style},
     token_counter::count_chat_messages,
     tool_executor::{ToolCallPreparation, ToolEnvelope, ToolExecutionError, ToolExecutor},
     tools::get_tool_required_params,
@@ -141,6 +142,7 @@ pub fn build_llm_messages(
                 tool_calls: None,
                 tool_call_id: None,
                 thinking: None,
+                thinking_blocks: None,
             });
         }
     }
@@ -175,6 +177,7 @@ pub fn build_llm_messages(
                 tool_calls: None,
                 tool_call_id: Some(orphan_id.clone()),
                 thinking: None,
+                thinking_blocks: None,
             });
         }
         pending.clear();
@@ -199,6 +202,7 @@ pub fn build_llm_messages(
                     tool_calls: None,
                     tool_call_id: Some(tool_call_id.to_string()),
                     thinking: None,
+                    thinking_blocks: None,
                 });
             } else {
                 out.push(LlmMessage {
@@ -207,6 +211,7 @@ pub fn build_llm_messages(
                     tool_calls: None,
                     tool_call_id: None,
                     thinking: None,
+                    thinking_blocks: None,
                 });
             }
         } else if role == "assistant" {
@@ -246,12 +251,16 @@ pub fn build_llm_messages(
                     });
                     let thinking =
                         v.get("thinking").and_then(|t| t.as_str()).map(|s| s.to_string());
+                    let thinking_blocks = v.get("thinking_blocks").and_then(|tb| {
+                        serde_json::from_value::<Vec<ThinkingBlock>>(tb.clone()).ok()
+                    });
                     out.push(LlmMessage {
                         role: "assistant".into(),
                         text_content,
                         tool_calls,
                         tool_call_id: None,
                         thinking,
+                        thinking_blocks,
                     });
                     continue;
                 }
@@ -262,6 +271,7 @@ pub fn build_llm_messages(
                 tool_calls: None,
                 tool_call_id: None,
                 thinking: None,
+                thinking_blocks: None,
             });
         } else {
             flush_orphans(&mut out, &mut pending_tool_call_ids);
@@ -275,6 +285,7 @@ pub fn build_llm_messages(
                             tool_calls: None,
                             tool_call_id: None,
                             thinking: None,
+                            thinking_blocks: None,
                         });
                         continue;
                     }
@@ -286,6 +297,7 @@ pub fn build_llm_messages(
                 tool_calls: None,
                 tool_call_id: None,
                 thinking: None,
+                thinking_blocks: None,
             });
         }
     }
@@ -351,6 +363,7 @@ pub fn project_messages(messages: &[StoredMessage], system_prompt: Option<&str>)
 struct StreamAccumulator {
     content: String,
     thinking: String,
+    thinking_blocks: Vec<ThinkingBlock>,
     tool_calls: Vec<AccTool>,
     finish_reason: String,
 }
@@ -370,7 +383,9 @@ async fn stream_chat<E: EventEmitter>(
     session_id: &str,
     emitter: &E,
     formatter: &dyn ChatFormatter,
+    secrets: &[String],
 ) -> Result<StreamAccumulator, String> {
+    let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
     let url = format!("{}{}", base_url.trim_end_matches('/'), formatter.chat_path());
     let mut last_err = String::from("Stream failed");
 
@@ -379,7 +394,7 @@ async fn stream_chat<E: EventEmitter>(
         let resp = match resp {
             Ok(r) => r,
             Err(e) => {
-                last_err = format!("LLM request error: {}", e);
+                last_err = sanitize_secret_text(&format!("LLM request error: {}", e), &secret_refs);
                 if attempt >= RETRY_DELAYS_MS.len() {
                     return Err(last_err);
                 }
@@ -394,7 +409,8 @@ async fn stream_chat<E: EventEmitter>(
             let err_type = classify_error(&text).unwrap_or_default();
             let retryable = !is_fatal(&err_type)
                 && (status.as_u16() == 429 || status.as_u16() == 503 || is_retryable(&err_type));
-            last_err = format!("LLM HTTP {}: {}", status, text);
+            last_err =
+                sanitize_secret_text(&format!("LLM HTTP {}: {}", status, text), &secret_refs);
             if !retryable || attempt >= RETRY_DELAYS_MS.len() {
                 return Err(last_err);
             }
@@ -406,7 +422,9 @@ async fn stream_chat<E: EventEmitter>(
         let mut buf: Vec<u8> = Vec::new();
         let mut stream = resp.bytes_stream();
         while let Some(chunk) = stream.next().await {
-            let bytes = chunk.map_err(|e| format!("Stream chunk error: {}", e))?;
+            let bytes = chunk.map_err(|e| {
+                sanitize_secret_text(&format!("Stream chunk error: {}", e), &secret_refs)
+            })?;
             buf.extend_from_slice(&bytes);
 
             // Decode only complete \n\n-terminated blocks. A network chunk can
@@ -425,6 +443,22 @@ async fn stream_chat<E: EventEmitter>(
                         Ok(d) => d,
                         Err(_) => continue,
                     };
+                    if delta.thinking_block_started {
+                        acc.thinking_blocks.push(ThinkingBlock {
+                            block_type: "thinking".into(),
+                            thinking: Some(String::new()),
+                            signature: Some(String::new()),
+                            data: None,
+                        });
+                    }
+                    if let Some(redacted) = delta.redacted_thinking_data {
+                        acc.thinking_blocks.push(ThinkingBlock {
+                            block_type: "redacted_thinking".into(),
+                            thinking: None,
+                            signature: None,
+                            data: Some(redacted),
+                        });
+                    }
                     if !delta.content_delta.is_empty() {
                         acc.content.push_str(&delta.content_delta);
                         emitter.emit(
@@ -437,6 +471,13 @@ async fn stream_chat<E: EventEmitter>(
                     }
                     if !delta.thinking_delta.is_empty() {
                         acc.thinking.push_str(&delta.thinking_delta);
+                        if let Some(last) = acc.thinking_blocks.last_mut() {
+                            if last.block_type == "thinking" {
+                                last.thinking
+                                    .get_or_insert_with(String::new)
+                                    .push_str(&delta.thinking_delta);
+                            }
+                        }
                         emitter.emit(
                             "agent-loop-thinking-delta",
                             json!({
@@ -444,6 +485,15 @@ async fn stream_chat<E: EventEmitter>(
                                 "content": delta.thinking_delta,
                             }),
                         );
+                    }
+                    if !delta.thinking_signature_delta.is_empty() {
+                        if let Some(last) = acc.thinking_blocks.last_mut() {
+                            if last.block_type == "thinking" {
+                                last.signature
+                                    .get_or_insert_with(String::new)
+                                    .push_str(&delta.thinking_signature_delta);
+                            }
+                        }
                     }
                     for tcd in &delta.tool_call_deltas {
                         let idx = tcd.index;
@@ -658,7 +708,8 @@ async fn run_agent_loop_inner<S: SessionStore, E: EventEmitter>(
 
     let base_url = get_base_url(settings);
     let headers = build_headers(settings)?;
-    let http_client = create_provider_http_client(settings);
+    let http_client = try_create_provider_http_client(settings)?;
+    let secrets = collect_sensitive_values(settings);
 
     let allowed_tools: HashSet<String> = settings
         .get("tools")
@@ -692,18 +743,21 @@ async fn run_agent_loop_inner<S: SessionStore, E: EventEmitter>(
         .unwrap_or(DEFAULT_TOKEN_BUDGET);
     let loop_started_at = std::time::Instant::now();
 
-    // Create formatter based on apiCompatibility setting.
+    // Create formatter based on resolved apiStyle (`completions`, `responses`, `anthropic-messages`).
     // DeepSeek requires reasoning_content replay for tool-call turns;
     // other providers (OpenAI o1/o3) reject it.
     let provider = settings_get_str(settings, "provider").unwrap_or("").to_lowercase();
     let is_deepseek = provider.contains("deep_seek") || provider.contains("deepseek");
     let openai_formatter = OpenAIChatFormatter { replay_reasoning: is_deepseek };
+    let responses_formatter = OpenAIResponsesFormatter::new();
     let anthropic_formatter = AnthropicChatFormatter;
-    let api_compat = settings_get_str(settings, "apiCompatibility").unwrap_or("openai-compatible");
-    let formatter: &dyn ChatFormatter = match api_compat {
-        "anthropic" => &anthropic_formatter,
+    let api_style = resolve_api_style(settings);
+    let formatter: &dyn ChatFormatter = match api_style {
+        "anthropic-messages" => &anthropic_formatter,
+        "responses" => &responses_formatter,
         _ => &openai_formatter,
     };
+    let request_options = ChatRequestOptions::from_settings(settings);
     let model = settings_get_str(settings, "model").unwrap_or("gpt-4o-mini");
 
     let mut cumulative_input_tokens: usize = 0;
@@ -780,7 +834,14 @@ async fn run_agent_loop_inner<S: SessionStore, E: EventEmitter>(
             return Ok(());
         }
         let raw_tools = settings.get("tools");
-        let body = formatter.build_request(model, system_prompt_str, &chat_msgs, raw_tools, true);
+        let body = formatter.build_request_with_options(
+            model,
+            system_prompt_str,
+            &chat_msgs,
+            raw_tools,
+            true,
+            &request_options,
+        );
         // Emit waiting-for-LLM event
         emitter.emit(
             "agent-loop-waiting-llm",
@@ -800,6 +861,7 @@ async fn run_agent_loop_inner<S: SessionStore, E: EventEmitter>(
                 session_id,
                 emitter,
                 formatter,
+                &secrets,
             );
             let cancel_fut = &mut cancel_rx;
             pin_mut!(stream_fut);
@@ -856,15 +918,29 @@ async fn run_agent_loop_inner<S: SessionStore, E: EventEmitter>(
 
         let assistant_message_id = new_id();
 
+        let signed_thinking_blocks: Vec<ThinkingBlock> = acc
+            .thinking_blocks
+            .iter()
+            .filter(|b| {
+                b.block_type == "redacted_thinking"
+                    || (b.block_type == "thinking"
+                        && b.signature.as_deref().is_some_and(|s| !s.is_empty()))
+            })
+            .cloned()
+            .collect();
+
         if acc.tool_calls.is_empty() {
-            let payload = if acc.thinking.is_empty() {
+            let payload = if acc.thinking.is_empty() && signed_thinking_blocks.is_empty() {
                 acc.content.clone()
             } else {
-                json!({
+                let mut obj = json!({
                     "content": acc.content,
                     "thinking": acc.thinking,
-                })
-                .to_string()
+                });
+                if !signed_thinking_blocks.is_empty() {
+                    obj["thinking_blocks"] = json!(signed_thinking_blocks);
+                }
+                obj.to_string()
             };
             inline_append(
                 store,
@@ -917,11 +993,14 @@ async fn run_agent_loop_inner<S: SessionStore, E: EventEmitter>(
                 })
             })
             .collect();
-        let assistant_payload = json!({
+        let mut assistant_payload = json!({
             "content": if acc.content.is_empty() { Value::Null } else { Value::String(acc.content.clone()) },
             "thinking": if acc.thinking.is_empty() { Value::Null } else { Value::String(acc.thinking.clone()) },
             "tool_calls": tool_calls_json,
         });
+        if !signed_thinking_blocks.is_empty() {
+            assistant_payload["thinking_blocks"] = json!(signed_thinking_blocks);
+        }
         inline_append(
             store,
             emitter,

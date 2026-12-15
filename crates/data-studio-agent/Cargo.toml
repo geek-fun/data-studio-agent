@@ -11,7 +11,7 @@ async-openai = { version = "0.32", features = ["chat-completion"] }
 async-trait = "0.1"
 futures = "0.3"
 rand = "0.8"
-reqwest = { version = "0.12", default-features = false, features = ["json", "stream"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "socks", "system-proxy"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tiktoken-rs = "0.7"

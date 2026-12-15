@@ -1,6 +1,8 @@
 use serde_json::{json, Value};
 
-use super::{ChatFormatter, LlmMessage, StreamDelta, StreamToolCallDelta};
+use crate::reasoning::{apply_openai_reasoning, uses_max_completion_tokens};
+
+use super::{ChatFormatter, ChatRequestOptions, LlmMessage, StreamDelta, StreamToolCallDelta};
 
 pub struct OpenAIChatFormatter {
     /// Whether to echo back `reasoning_content` from the prior assistant
@@ -105,13 +107,44 @@ impl ChatFormatter for OpenAIChatFormatter {
         body
     }
 
+    fn build_request_with_options(
+        &self,
+        model: &str,
+        system_prompt: Option<&str>,
+        messages: &[LlmMessage],
+        tools: Option<&Value>,
+        stream: bool,
+        options: &ChatRequestOptions,
+    ) -> Value {
+        let mut body = self.build_request(model, system_prompt, messages, tools, stream);
+        if let Some(obj) = body.as_object_mut() {
+            if let Some(tokens) = options.max_output_tokens {
+                if tokens > 0 {
+                    let key = if uses_max_completion_tokens(model) {
+                        "max_completion_tokens"
+                    } else {
+                        "max_tokens"
+                    };
+                    obj.insert(key.to_string(), json!(tokens));
+                }
+            }
+            apply_openai_reasoning(
+                obj,
+                &options.provider,
+                model,
+                options.reasoning_effort,
+                false,
+                options.supports_reasoning_override,
+            );
+        }
+        body
+    }
+
     fn parse_chunk(&self, data: &str) -> Result<StreamDelta, String> {
         if data == "[DONE]" {
             return Ok(StreamDelta {
-                content_delta: String::new(),
-                thinking_delta: String::new(),
-                tool_call_deltas: vec![],
                 finish_reason: Some("stop".into()),
+                ..StreamDelta::default()
             });
         }
         let v: Value =
@@ -122,6 +155,7 @@ impl ChatFormatter for OpenAIChatFormatter {
         let content = delta.get("content").and_then(|c| c.as_str()).unwrap_or("").to_string();
         let thinking = delta
             .get("reasoning_content")
+            .or_else(|| delta.get("reasoning"))
             .or_else(|| delta.get("thinking"))
             .and_then(|c| c.as_str())
             .unwrap_or("")
@@ -158,29 +192,42 @@ impl ChatFormatter for OpenAIChatFormatter {
             thinking_delta: thinking,
             tool_call_deltas,
             finish_reason,
+            ..StreamDelta::default()
         })
+    }
+
+    fn extract_non_streaming_text(&self, payload: &Value) -> String {
+        payload["choices"][0]["message"]["content"].as_str().unwrap_or_default().to_owned()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::chat_formatter::{LlmMessage, LlmToolCall};
+    use crate::{
+        chat_formatter::{LlmMessage, LlmToolCall},
+        reasoning::ReasoningEffort,
+    };
 
     fn make_fmt() -> OpenAIChatFormatter {
         OpenAIChatFormatter::new()
     }
 
-    #[test]
-    fn test_build_request_with_system_and_user() {
-        let f = make_fmt();
-        let msgs = vec![LlmMessage {
+    fn user_msg(text: &str) -> LlmMessage {
+        LlmMessage {
             role: "user".into(),
-            text_content: "Hello".into(),
+            text_content: text.into(),
             tool_calls: None,
             tool_call_id: None,
             thinking: None,
-        }];
+            thinking_blocks: None,
+        }
+    }
+
+    #[test]
+    fn test_build_request_with_system_and_user() {
+        let f = make_fmt();
+        let msgs = vec![user_msg("Hello")];
         let body = f.build_request("gpt-4", Some("You are helpful."), &msgs, None, true);
         assert_eq!(body["model"], "gpt-4");
         assert_eq!(body["stream"], true);
@@ -193,13 +240,7 @@ mod tests {
     #[test]
     fn test_build_request_no_system_prompt() {
         let f = make_fmt();
-        let msgs = vec![LlmMessage {
-            role: "user".into(),
-            text_content: "Hi".into(),
-            tool_calls: None,
-            tool_call_id: None,
-            thinking: None,
-        }];
+        let msgs = vec![user_msg("Hi")];
         let body = f.build_request("gpt-4", None, &msgs, None, false);
         assert_eq!(body["stream"], false);
         assert_eq!(body["messages"].as_array().unwrap().len(), 1);
@@ -219,6 +260,7 @@ mod tests {
             }]),
             tool_call_id: None,
             thinking: Some("I need to find this".into()),
+            thinking_blocks: None,
         }];
         let body = f.build_request("gpt-4", None, &msgs, None, true);
         let assistant = &body["messages"][0];
@@ -230,13 +272,7 @@ mod tests {
     #[test]
     fn test_build_request_with_tools_param() {
         let f = make_fmt();
-        let msgs = vec![LlmMessage {
-            role: "user".into(),
-            text_content: "Search for X".into(),
-            tool_calls: None,
-            tool_call_id: None,
-            thinking: None,
-        }];
+        let msgs = vec![user_msg("Search for X")];
         let tools = json!([{
             "type": "function",
             "function": { "name": "search", "description": "Search tool", "parameters": { "type": "object" } }
@@ -255,10 +291,27 @@ mod tests {
             tool_calls: None,
             tool_call_id: Some("call_1".into()),
             thinking: None,
+            thinking_blocks: None,
         }];
         let body = f.build_request("gpt-4", None, &msgs, None, true);
         assert_eq!(body["messages"][0]["role"], "tool");
         assert_eq!(body["messages"][0]["tool_call_id"], "call_1");
+    }
+
+    #[test]
+    fn test_build_request_with_options_uses_max_completion_tokens_and_reasoning() {
+        let f = make_fmt();
+        let msgs = vec![user_msg("Plan carefully")];
+        let opts = ChatRequestOptions {
+            provider: "openai".into(),
+            max_output_tokens: Some(4096),
+            reasoning_effort: ReasoningEffort::Max,
+            supports_reasoning_override: None,
+        };
+        let body = f.build_request_with_options("gpt-5.4", None, &msgs, None, true, &opts);
+        assert_eq!(body["max_completion_tokens"], 4096);
+        assert!(body.get("max_tokens").is_none());
+        assert_eq!(body["reasoning_effort"], "xhigh");
     }
 
     #[test]
@@ -276,6 +329,10 @@ mod tests {
         let data = r#"{"choices":[{"index":0,"delta":{"reasoning_content":"thinking..."},"finish_reason":null}]}"#;
         let delta = f.parse_chunk(data).unwrap();
         assert_eq!(delta.thinking_delta, "thinking...");
+
+        let data_alt = r#"{"choices":[{"index":0,"delta":{"reasoning":"alt thinking"},"finish_reason":null}]}"#;
+        let delta_alt = f.parse_chunk(data_alt).unwrap();
+        assert_eq!(delta_alt.thinking_delta, "alt thinking");
     }
 
     #[test]
