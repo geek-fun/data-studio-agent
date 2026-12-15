@@ -2,7 +2,9 @@ use serde_json::{json, Value};
 
 use crate::reasoning::apply_openai_reasoning;
 
-use super::{ChatFormatter, ChatRequestOptions, LlmMessage, StreamDelta, StreamToolCallDelta};
+use super::{
+    ChatFormatter, ChatRequestOptions, LlmMessage, StreamDelta, StreamToolCallDelta, TokenUsage,
+};
 
 /// OpenAI Responses API (`/responses`) formatter supporting streaming text,
 /// reasoning summary/text deltas, function tool calls, and non-streaming text
@@ -30,17 +32,18 @@ impl ChatFormatter for OpenAIResponsesFormatter {
         stream: bool,
     ) -> Value {
         let mut instructions_parts: Vec<String> = Vec::new();
-        if let Some(sys) = system_prompt {
-            if !sys.is_empty() {
-                instructions_parts.push(sys.to_string());
-            }
+        let top_sys = system_prompt.filter(|s| !s.is_empty());
+        if let Some(sys) = top_sys {
+            instructions_parts.push(sys.to_string());
         }
 
         let mut input_items: Vec<Value> = Vec::new();
-        for msg in messages {
+        for (idx, msg) in messages.iter().enumerate() {
             match msg.role.as_str() {
                 "system" => {
-                    if !msg.text_content.is_empty() {
+                    if !msg.text_content.is_empty()
+                        && !(idx == 0 && top_sys == Some(msg.text_content.as_str()))
+                    {
                         instructions_parts.push(msg.text_content.clone());
                     }
                 },
@@ -52,6 +55,19 @@ impl ChatFormatter for OpenAIResponsesFormatter {
                     }));
                 },
                 "assistant" => {
+                    if let Some(ref blocks) = msg.thinking_blocks {
+                        for block in blocks {
+                            if block.block_type == "reasoning_encrypted" {
+                                if let Some(ref encrypted) = block.data {
+                                    input_items.push(json!({
+                                        "type": "reasoning",
+                                        "summary": [],
+                                        "encrypted_content": encrypted,
+                                    }));
+                                }
+                            }
+                        }
+                    }
                     if !msg.text_content.is_empty() {
                         input_items.push(json!({
                             "type": "message",
@@ -137,6 +153,11 @@ impl ChatFormatter for OpenAIResponsesFormatter {
                     obj.insert("max_output_tokens".to_string(), json!(tokens));
                 }
             }
+            if options.enable_prompt_cache {
+                if let Some(ref key) = options.prompt_cache_key {
+                    obj.insert("prompt_cache_key".to_string(), Value::String(key.clone()));
+                }
+            }
             apply_openai_reasoning(
                 obj,
                 &options.provider,
@@ -145,6 +166,10 @@ impl ChatFormatter for OpenAIResponsesFormatter {
                 true,
                 options.supports_reasoning_override,
             );
+            if obj.contains_key("reasoning") {
+                // Request encrypted reasoning items so multi-turn tool calls retain context.
+                obj.insert("include".to_string(), json!(["reasoning.encrypted_content"]));
+            }
         }
         body
     }
@@ -210,11 +235,36 @@ impl ChatFormatter for OpenAIResponsesFormatter {
                     ..StreamDelta::default()
                 })
             },
-            "response.completed" => {
-                Ok(StreamDelta { finish_reason: Some("stop".into()), ..StreamDelta::default() })
+            "response.output_item.done" => {
+                let encrypted = v
+                    .get("item")
+                    .filter(|item| item.get("type").and_then(Value::as_str) == Some("reasoning"))
+                    .and_then(|item| item.get("encrypted_content"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                Ok(StreamDelta { encrypted_reasoning_data: encrypted, ..StreamDelta::default() })
             },
-            "response.incomplete" => {
-                Ok(StreamDelta { finish_reason: Some("length".into()), ..StreamDelta::default() })
+            "response.completed" | "response.incomplete" => {
+                let usage = v.get("response").and_then(|r| r.get("usage")).map(|u| {
+                    let input_tokens = u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
+                    let output_tokens = u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
+                    let cached_tokens = u
+                        .get("input_tokens_details")
+                        .and_then(|d| d.get("cached_tokens"))
+                        .and_then(Value::as_u64);
+                    let reasoning_tokens = u
+                        .get("output_tokens_details")
+                        .and_then(|d| d.get("reasoning_tokens"))
+                        .and_then(Value::as_u64);
+                    TokenUsage { input_tokens, output_tokens, cached_tokens, reasoning_tokens }
+                });
+                let finish_reason = if event_type == "response.incomplete" {
+                    Some("length".into())
+                } else {
+                    Some("stop".into())
+                };
+                Ok(StreamDelta { finish_reason, usage, ..StreamDelta::default() })
             },
             "response.failed" | "error" => {
                 let msg = v
@@ -299,6 +349,7 @@ mod tests {
             max_output_tokens: Some(2048),
             reasoning_effort: ReasoningEffort::Max,
             supports_reasoning_override: None,
+            ..ChatRequestOptions::default()
         };
         let body = f.build_request_with_options(
             "gpt-5.4",
@@ -352,5 +403,72 @@ mod tests {
             ]
         });
         assert_eq!(f.extract_non_streaming_text(&payload), "Summary line");
+    }
+
+    #[test]
+    fn replays_encrypted_reasoning_and_parses_completed_usage() {
+        use crate::chat_formatter::ThinkingBlock;
+        let f = OpenAIResponsesFormatter::new();
+        let msgs = vec![
+            LlmMessage {
+                role: "system".into(),
+                text_content: "Be brief".into(),
+                tool_calls: None,
+                tool_call_id: None,
+                thinking: None,
+                thinking_blocks: None,
+            },
+            LlmMessage {
+                role: "assistant".into(),
+                text_content: "Done".into(),
+                tool_calls: None,
+                tool_call_id: None,
+                thinking: None,
+                thinking_blocks: Some(vec![ThinkingBlock {
+                    block_type: "reasoning_encrypted".into(),
+                    thinking: None,
+                    signature: None,
+                    data: Some("enc_blob_123".into()),
+                }]),
+            },
+        ];
+        let opts = ChatRequestOptions {
+            provider: "openai".into(),
+            reasoning_effort: ReasoningEffort::High,
+            enable_prompt_cache: true,
+            prompt_cache_key: Some("sess-42".into()),
+            ..ChatRequestOptions::default()
+        };
+        let body =
+            f.build_request_with_options("gpt-5.4", Some("Be brief"), &msgs, None, true, &opts);
+        assert_eq!(body["instructions"], "Be brief");
+        assert_eq!(body["prompt_cache_key"], "sess-42");
+        assert_eq!(body["reasoning"]["summary"], "auto");
+        assert!(
+            body["input"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["type"] == "reasoning"
+                    && item["encrypted_content"] == "enc_blob_123")
+        );
+
+        let done_item = f
+            .parse_chunk(
+                r#"{"type":"response.output_item.done","item":{"type":"reasoning","encrypted_content":"enc_xyz"}}"#,
+            )
+            .unwrap();
+        assert_eq!(done_item.encrypted_reasoning_data.as_deref(), Some("enc_xyz"));
+
+        let completed = f
+            .parse_chunk(
+                r#"{"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":500,"output_tokens":90,"input_tokens_details":{"cached_tokens":200},"output_tokens_details":{"reasoning_tokens":30}}}}"#,
+            )
+            .unwrap();
+        let usage = completed.usage.expect("completed usage");
+        assert_eq!(usage.input_tokens, 500);
+        assert_eq!(usage.output_tokens, 90);
+        assert_eq!(usage.cached_tokens, Some(200));
+        assert_eq!(usage.reasoning_tokens, Some(30));
     }
 }

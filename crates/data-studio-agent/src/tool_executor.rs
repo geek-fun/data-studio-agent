@@ -62,6 +62,35 @@ impl From<String> for ToolExecutionError {
     }
 }
 
+/// Rich operator confirmation decision for pending tool calls.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "decision", rename_all = "snake_case")]
+pub enum ConfirmationDecision {
+    AllowOnce,
+    AllowSession,
+    Deny {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    Cancel,
+}
+
+impl ConfirmationDecision {
+    pub fn is_allowed(&self) -> bool {
+        matches!(self, Self::AllowOnce | Self::AllowSession)
+    }
+}
+
+impl From<bool> for ConfirmationDecision {
+    fn from(allowed: bool) -> Self {
+        if allowed {
+            Self::AllowOnce
+        } else {
+            Self::Deny { reason: None }
+        }
+    }
+}
+
 /// Application-provided trait for executing tool calls.
 /// Each app implements this trait, wiring its own capability registry.
 #[async_trait]
@@ -85,6 +114,24 @@ pub trait ToolExecutor: Send + Sync {
         })
     }
 
+    /// Whether a failed execution of `tool_name` is safe to auto-retry.
+    /// Defaults to `true` ONLY for `RiskLevel::Safe` tools so mutating or
+    /// destructive tools are never blindly re-executed on timeout/failure.
+    fn is_tool_idempotent(&self, _tool_name: &str, risk: Option<RiskLevel>) -> bool {
+        matches!(risk, Some(RiskLevel::Safe))
+    }
+
+    /// Optional per-tool execution timeout override in seconds.
+    fn tool_timeout_secs(&self, _tool_name: &str) -> Option<u64> {
+        None
+    }
+
+    /// Optional redaction hook applied to tool output before persistence or
+    /// prompt injection.
+    fn redact_output(&self, text: &str) -> String {
+        text.to_owned()
+    }
+
     /// Called on every attempt, including retries and renewed approvals, with the
     /// latest approved preparation's context. Revalidate authorization and source
     /// scope at dispatch; return `Denied` for forbidden access without executing.
@@ -100,6 +147,19 @@ pub trait ToolExecutor: Send + Sync {
         connection_config: &Value,
     ) -> Result<ToolEnvelope, ToolExecutionError> {
         self.execute(tool_name, arguments, connection_config).await.map_err(Into::into)
+    }
+
+    /// Cooperative-cancellation variant of [`Self::execute_checked`].
+    /// `cancel` transitions from `false` to `true` when the active run is cancelled.
+    /// Defaults to delegating to [`Self::execute_checked`].
+    async fn execute_checked_with_cancel(
+        &self,
+        tool_name: &str,
+        arguments: &Value,
+        connection_config: &Value,
+        _cancel: &tokio::sync::watch::Receiver<bool>,
+    ) -> Result<ToolEnvelope, ToolExecutionError> {
+        self.execute_checked(tool_name, arguments, connection_config).await
     }
 
     async fn execute(

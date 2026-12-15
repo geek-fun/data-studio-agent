@@ -2,7 +2,9 @@ use serde_json::{json, Value};
 
 use crate::reasoning::apply_anthropic_reasoning;
 
-use super::{ChatFormatter, ChatRequestOptions, LlmMessage, StreamDelta, StreamToolCallDelta};
+use super::{
+    ChatFormatter, ChatRequestOptions, LlmMessage, StreamDelta, StreamToolCallDelta, TokenUsage,
+};
 
 pub struct AnthropicChatFormatter;
 
@@ -20,15 +22,16 @@ impl ChatFormatter for AnthropicChatFormatter {
         stream: bool,
     ) -> Value {
         let mut system_parts = Vec::new();
-        if let Some(sys) = system_prompt {
-            if !sys.is_empty() {
-                system_parts.push(sys.to_string());
-            }
+        let top_sys = system_prompt.filter(|s| !s.is_empty());
+        if let Some(sys) = top_sys {
+            system_parts.push(sys.to_string());
         }
         let mut anthropic_msgs: Vec<Value> = Vec::new();
-        for msg in messages {
+        for (idx, msg) in messages.iter().enumerate() {
             if msg.role == "system" {
-                if !msg.text_content.is_empty() {
+                if !msg.text_content.is_empty()
+                    && !(idx == 0 && top_sys == Some(msg.text_content.as_str()))
+                {
                     system_parts.push(msg.text_content.clone());
                 }
                 continue;
@@ -84,14 +87,34 @@ impl ChatFormatter for AnthropicChatFormatter {
                     anthropic_msgs.push(json!({"role": "assistant", "content": content}));
                 },
                 "tool" => {
-                    anthropic_msgs.push(json!({
-                        "role": "user",
-                        "content": [{
-                            "type": "tool_result",
-                            "tool_use_id": msg.tool_call_id,
-                            "content": msg.text_content
-                        }]
-                    }));
+                    let result_block = json!({
+                        "type": "tool_result",
+                        "tool_use_id": msg.tool_call_id,
+                        "content": msg.text_content
+                    });
+                    // Coalesce consecutive tool results into a single `user` turn
+                    // as required by Anthropic's alternating-role API contract.
+                    let can_append = anthropic_msgs.last().is_some_and(|prev| {
+                        prev.get("role").and_then(Value::as_str) == Some("user")
+                            && prev.get("content").and_then(Value::as_array).is_some_and(|blocks| {
+                                blocks.first().and_then(|b| b.get("type")).and_then(Value::as_str)
+                                    == Some("tool_result")
+                            })
+                    });
+                    if can_append {
+                        if let Some(arr) = anthropic_msgs
+                            .last_mut()
+                            .and_then(|prev| prev.get_mut("content"))
+                            .and_then(Value::as_array_mut)
+                        {
+                            arr.push(result_block);
+                        }
+                    } else {
+                        anthropic_msgs.push(json!({
+                            "role": "user",
+                            "content": [result_block]
+                        }));
+                    }
                 },
                 _ => {
                     anthropic_msgs.push(json!({
@@ -147,6 +170,25 @@ impl ChatFormatter for AnthropicChatFormatter {
     ) -> Value {
         let mut body = self.build_request(model, system_prompt, messages, tools, stream);
         if let Some(obj) = body.as_object_mut() {
+            if options.enable_prompt_cache {
+                if let Some(sys) = obj.get("system").and_then(Value::as_str).map(str::to_owned) {
+                    if !sys.is_empty() {
+                        obj.insert(
+                            "system".to_string(),
+                            json!([{
+                                "type": "text",
+                                "text": sys,
+                                "cache_control": { "type": "ephemeral" }
+                            }]),
+                        );
+                    }
+                }
+                if let Some(arr) = obj.get_mut("tools").and_then(Value::as_array_mut) {
+                    if let Some(last) = arr.last_mut().and_then(Value::as_object_mut) {
+                        last.insert("cache_control".to_string(), json!({ "type": "ephemeral" }));
+                    }
+                }
+            }
             apply_anthropic_reasoning(
                 obj,
                 &options.provider,
@@ -241,8 +283,14 @@ impl ChatFormatter for AnthropicChatFormatter {
                             .and_then(|t| t.as_str())
                             .unwrap_or("")
                             .to_string();
+                        let initial_sig = block
+                            .get("signature")
+                            .and_then(|s| s.as_str())
+                            .unwrap_or("")
+                            .to_string();
                         Ok(StreamDelta {
                             thinking_delta: initial,
+                            thinking_signature_delta: initial_sig,
                             thinking_block_started: true,
                             ..StreamDelta::default()
                         })
@@ -276,13 +324,38 @@ impl ChatFormatter for AnthropicChatFormatter {
                     ..StreamDelta::default()
                 })
             },
+            "message_start" => {
+                let usage = v.get("message").and_then(|m| m.get("usage")).map(|u| {
+                    let input_tokens = u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
+                    let output_tokens = u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
+                    let cached_tokens = u.get("cache_read_input_tokens").and_then(Value::as_u64);
+                    TokenUsage {
+                        input_tokens,
+                        output_tokens,
+                        cached_tokens,
+                        reasoning_tokens: None,
+                    }
+                });
+                Ok(StreamDelta { usage, ..StreamDelta::default() })
+            },
             "message_delta" => {
                 let stop = v
                     .get("delta")
                     .and_then(|d| d.get("stop_reason"))
                     .and_then(|s| s.as_str())
                     .map(|s| s.to_string());
-                Ok(StreamDelta { finish_reason: stop, ..StreamDelta::default() })
+                let usage = v.get("usage").map(|u| {
+                    let input_tokens = u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
+                    let output_tokens = u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
+                    let cached_tokens = u.get("cache_read_input_tokens").and_then(Value::as_u64);
+                    TokenUsage {
+                        input_tokens,
+                        output_tokens,
+                        cached_tokens,
+                        reasoning_tokens: None,
+                    }
+                });
+                Ok(StreamDelta { finish_reason: stop, usage, ..StreamDelta::default() })
             },
             "message_stop" => {
                 Ok(StreamDelta { finish_reason: Some("end_turn".into()), ..StreamDelta::default() })
@@ -431,6 +504,7 @@ mod tests {
             max_output_tokens: None,
             reasoning_effort: ReasoningEffort::Max,
             supports_reasoning_override: None,
+            ..ChatRequestOptions::default()
         };
         let body =
             f.build_request_with_options("claude-sonnet-4-6", None, &msgs, None, true, &opts);
@@ -537,5 +611,79 @@ mod tests {
         let data = r#"data: {"type":"message_stop"}"#;
         let delta = f.parse_chunk(data).unwrap();
         assert_eq!(delta.finish_reason, Some("end_turn".into()));
+    }
+
+    #[test]
+    fn test_coalesces_consecutive_tool_results_and_deduplicates_system_and_caches() {
+        let f = AnthropicChatFormatter;
+        let msgs = vec![
+            LlmMessage {
+                role: "system".into(),
+                text_content: "Sys prompt".into(),
+                tool_calls: None,
+                tool_call_id: None,
+                thinking: None,
+                thinking_blocks: None,
+            },
+            user_msg("Run two tools"),
+            LlmMessage {
+                role: "assistant".into(),
+                text_content: String::new(),
+                tool_calls: Some(vec![
+                    LlmToolCall { id: "t1".into(), name: "a".into(), arguments: "{}".into() },
+                    LlmToolCall { id: "t2".into(), name: "b".into(), arguments: "{}".into() },
+                ]),
+                tool_call_id: None,
+                thinking: None,
+                thinking_blocks: None,
+            },
+            LlmMessage {
+                role: "tool".into(),
+                text_content: "res 1".into(),
+                tool_calls: None,
+                tool_call_id: Some("t1".into()),
+                thinking: None,
+                thinking_blocks: None,
+            },
+            LlmMessage {
+                role: "tool".into(),
+                text_content: "res 2".into(),
+                tool_calls: None,
+                tool_call_id: Some("t2".into()),
+                thinking: None,
+                thinking_blocks: None,
+            },
+        ];
+        let tools = json!([{
+            "type": "function",
+            "function": { "name": "a", "description": "desc", "parameters": {"type": "object"} }
+        }]);
+        let opts = ChatRequestOptions {
+            provider: "anthropic".into(),
+            enable_prompt_cache: true,
+            ..ChatRequestOptions::default()
+        };
+        let body = f.build_request_with_options(
+            "claude-sonnet-4",
+            Some("Sys prompt"),
+            &msgs,
+            Some(&tools),
+            true,
+            &opts,
+        );
+        // System prompt is cached as a single block and NOT duplicated.
+        let sys_blocks = body["system"].as_array().expect("cached system array");
+        assert_eq!(sys_blocks.len(), 1);
+        assert_eq!(sys_blocks[0]["text"], "Sys prompt");
+        assert_eq!(sys_blocks[0]["cache_control"]["type"], "ephemeral");
+        assert_eq!(body["tools"][0]["cache_control"]["type"], "ephemeral");
+        // Consecutive tool messages are merged into ONE user message with two tool_result blocks.
+        let out_msgs = body["messages"].as_array().unwrap();
+        assert_eq!(out_msgs.len(), 3);
+        assert_eq!(out_msgs[2]["role"], "user");
+        let tool_blocks = out_msgs[2]["content"].as_array().unwrap();
+        assert_eq!(tool_blocks.len(), 2);
+        assert_eq!(tool_blocks[0]["tool_use_id"], "t1");
+        assert_eq!(tool_blocks[1]["tool_use_id"], "t2");
     }
 }

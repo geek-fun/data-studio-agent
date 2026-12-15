@@ -2,7 +2,7 @@ use std::{collections::HashMap, sync::OnceLock};
 
 use serde_json::Value;
 
-use super::types::Capability;
+use super::types::{Capability, DynamicCapability};
 
 static REGISTRY: OnceLock<CapabilityRegistry> = OnceLock::new();
 
@@ -18,9 +18,10 @@ pub fn try_registry() -> Option<&'static CapabilityRegistry> {
 }
 
 /// The capability registry — a name-indexed collection of all
-/// capabilities in the application.
+/// capabilities in the application (static built-in + optional dynamic entries).
 pub struct CapabilityRegistry {
     capabilities: HashMap<&'static str, Capability>,
+    dynamic_capabilities: HashMap<String, DynamicCapability>,
 }
 
 impl Default for CapabilityRegistry {
@@ -31,25 +32,57 @@ impl Default for CapabilityRegistry {
 
 impl CapabilityRegistry {
     pub fn new() -> Self {
-        Self { capabilities: HashMap::new() }
+        Self { capabilities: HashMap::new(), dynamic_capabilities: HashMap::new() }
     }
 
-    /// Register a single capability. Panics on duplicate names to catch
+    /// Register a single static capability. Panics on duplicate names to catch
     /// registration errors early.
     pub fn register(&mut self, capability: Capability) {
         let name = capability.name;
-        if self.capabilities.contains_key(name) {
+        if self.capabilities.contains_key(name) || self.dynamic_capabilities.contains_key(name) {
             panic!("Duplicate capability registration: {}", name);
         }
         self.capabilities.insert(name, capability);
     }
 
-    /// Look up a capability by name.
+    /// Register a dynamic or per-session capability (e.g., host-conditional or MCP tools).
+    pub fn register_dynamic(&mut self, capability: DynamicCapability) -> Result<(), String> {
+        let key = capability.name.as_ref().to_owned();
+        if self.capabilities.contains_key(key.as_str())
+            || self.dynamic_capabilities.contains_key(&key)
+        {
+            return Err(format!("Duplicate capability registration: {}", key));
+        }
+        self.dynamic_capabilities.insert(key, capability);
+        Ok(())
+    }
+
+    /// Look up a static capability by name.
     pub fn get(&self, name: &str) -> Option<&Capability> {
         self.capabilities.get(name)
     }
 
-    /// Iterate over all registered capabilities.
+    /// Look up either a static or dynamic capability as a [`DynamicCapability`].
+    pub fn get_any(&self, name: &str) -> Option<DynamicCapability> {
+        if let Some(cap) = self.capabilities.get(name) {
+            return Some(DynamicCapability::from(cap));
+        }
+        self.dynamic_capabilities.get(name).cloned()
+    }
+
+    /// Return all agent-tagged capabilities (both static and dynamic) as descriptors.
+    pub fn agent_tools_any(&self) -> Vec<DynamicCapability> {
+        let mut out: Vec<DynamicCapability> = self
+            .capabilities
+            .values()
+            .filter(|cap| cap.tags.contains(&"agent"))
+            .map(DynamicCapability::from)
+            .collect();
+        out.extend(self.dynamic_capabilities.values().filter(|cap| cap.has_tag("agent")).cloned());
+        out
+    }
+
+    /// Iterate over all registered static capabilities.
     pub fn iter(&self) -> impl Iterator<Item = &Capability> {
         self.capabilities.values()
     }

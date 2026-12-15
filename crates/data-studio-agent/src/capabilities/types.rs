@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{borrow::Cow, sync::Arc};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -88,4 +88,45 @@ pub struct Capability {
     pub tags: &'static [&'static str],
     /// Whether this capability can run in parallel with other capabilities.
     pub parallel_ok: bool,
+}
+
+/// Extensible dynamic capability descriptor supporting runtime-composed,
+/// per-session, or plugin/MCP capabilities alongside static [`Capability`] rows.
+#[derive(Clone)]
+pub struct DynamicCapability {
+    pub name: Cow<'static, str>,
+    pub description: Cow<'static, str>,
+    pub handler: Arc<dyn CapabilityHandler>,
+    pub input_schema: Value,
+    pub risk_level: RiskLevel,
+    pub required_permission: Cow<'static, str>,
+    pub source_kind: SourceKind,
+    pub tags: Vec<Cow<'static, str>>,
+    pub parallel_ok: bool,
+    pub idempotent: bool,
+    pub timeout_secs: Option<u64>,
+}
+
+impl DynamicCapability {
+    pub fn has_tag(&self, tag: &str) -> bool {
+        self.tags.iter().any(|t| t.as_ref() == tag)
+    }
+}
+
+impl From<&Capability> for DynamicCapability {
+    fn from(cap: &Capability) -> Self {
+        Self {
+            name: Cow::Borrowed(cap.name),
+            description: Cow::Borrowed(cap.description),
+            handler: Arc::clone(&cap.handler),
+            input_schema: cap.input_schema.clone(),
+            risk_level: cap.risk_level,
+            required_permission: Cow::Borrowed(cap.required_permission),
+            source_kind: cap.source_kind.clone(),
+            tags: cap.tags.iter().map(|t| Cow::Borrowed(*t)).collect(),
+            parallel_ok: cap.parallel_ok,
+            idempotent: cap.risk_level == RiskLevel::Safe,
+            timeout_secs: None,
+        }
+    }
 }

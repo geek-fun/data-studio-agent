@@ -1,10 +1,93 @@
 use std::{collections::HashMap, sync::Arc};
 
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::tool_executor::ToolExecutor;
+
+// ---------------------------------------------------------------------------
+// Session, hydration & audit data models
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionSummary {
+    pub id: String,
+    pub title: String,
+    pub status: String,
+    pub scope_id: Option<String>,
+    pub permissions_mode: String,
+    pub model_id: Option<String>,
+    pub pinned_at: Option<i64>,
+    pub archived_at: Option<i64>,
+    pub title_customized: bool,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub message_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HydratedToolCall {
+    pub id: String,
+    pub message_id: String,
+    pub tool_name: String,
+    pub arguments: String,
+    pub status: String,
+    pub full_result: Option<String>,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HydratedMessage {
+    pub id: String,
+    pub session_id: String,
+    pub role: String,
+    pub content: String,
+    pub created_at: i64,
+    pub tool_calls: Vec<HydratedToolCall>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuditLogEntry {
+    pub id: String,
+    pub timestamp_ms: i64,
+    pub actor_kind: String,
+    pub actor_name: String,
+    pub target_id: Option<String>,
+    pub target_label: Option<String>,
+    pub session_id: Option<String>,
+    pub tool_name: String,
+    pub command_or_summary: String,
+    pub risk_level: String,
+    pub decision: String,
+    pub exit_status: Option<i64>,
+    pub duration_ms: Option<i64>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuditLogFilter {
+    pub actor_kind: Option<String>,
+    pub target_id: Option<String>,
+    pub risk_level: Option<String>,
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfirmationRule {
+    pub id: String,
+    pub session_id: String,
+    pub tool_name: String,
+    pub action: String,
+    pub created_at: i64,
+}
 
 // ---------------------------------------------------------------------------
 // SessionStore — application-provided persistence layer
@@ -65,6 +148,43 @@ pub trait SessionStore: Send + Sync {
 
     /// Get the per-session compaction lock. Only one compaction runs per session at a time.
     fn compact_lock(&self, session_id: &str) -> Arc<AsyncMutex<()>>;
+
+    // -- Defaulted enterprise persistence extensions (opt-in / implemented on SqliteSessionStore) --
+
+    /// Retrieve the full stored tool result for a completed tool call.
+    async fn get_tool_full_result(&self, _tool_call_id: &str) -> Result<String, String> {
+        Err("get_tool_full_result is not implemented for this SessionStore".to_string())
+    }
+
+    /// Load full hydrated messages (including linked tool calls and stored results).
+    async fn load_hydrated_messages(
+        &self,
+        _session_id: &str,
+    ) -> Result<Vec<HydratedMessage>, String> {
+        Err("load_hydrated_messages is not implemented for this SessionStore".to_string())
+    }
+
+    /// Delete `message_id` and all subsequent messages in `session_id` (for Edit/Regenerate).
+    async fn rewind_from_message(
+        &self,
+        _session_id: &str,
+        _message_id: &str,
+    ) -> Result<usize, String> {
+        Err("rewind_from_message is not implemented for this SessionStore".to_string())
+    }
+
+    /// Append an immutable audit record (survives session deletion/clearing).
+    async fn record_audit_entry(&self, _entry: AuditLogEntry) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Query immutable audit log records.
+    async fn list_audit_entries(
+        &self,
+        _filter: AuditLogFilter,
+    ) -> Result<Vec<AuditLogEntry>, String> {
+        Ok(Vec::new())
+    }
 }
 
 // ---------------------------------------------------------------------------

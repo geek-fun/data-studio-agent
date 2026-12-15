@@ -375,6 +375,44 @@ pub fn uses_max_completion_tokens(model_id: &str) -> bool {
     )
 }
 
+/// Whether an OpenAI Chat Completions request should echo back prior assistant
+/// `reasoning_content` across multi-turn tool calls.
+///
+/// DeepSeek, Kimi, GLM, and Qwen thinking models require or support
+/// `reasoning_content` replay (even when accessed via OpenRouter/LiteLLM/custom
+/// gateways), while OpenAI's Chat Completions API rejects that field.
+pub fn should_replay_reasoning_content(provider: &str, model_id: &str) -> bool {
+    let normalized = normalize_model_id(model_id);
+    let family = classify_family(&normalized);
+    if matches!(
+        family,
+        ModelFamily::Gpt56
+            | ModelFamily::Gpt52Or54
+            | ModelFamily::Gpt51
+            | ModelFamily::Gpt5
+            | ModelFamily::OpenAiOSeries
+    ) {
+        return false;
+    }
+    if matches!(
+        family,
+        ModelFamily::DeepSeekV4
+            | ModelFamily::DeepSeekFixed
+            | ModelFamily::KimiK3
+            | ModelFamily::KimiK26
+            | ModelFamily::Glm53Plus
+            | ModelFamily::Glm52Or47
+            | ModelFamily::Qwen38Max
+            | ModelFamily::Qwen3Binary
+    ) || normalized.starts_with("deepseek")
+        || normalized.starts_with("kimi")
+    {
+        return true;
+    }
+    let prov = provider.to_ascii_lowercase();
+    prov.contains("deepseek") || prov.contains("deep_seek")
+}
+
 /// Apply canonical `ReasoningEffort` to an OpenAI Chat Completions or Responses
 /// request body using model-family-verified wire fields.
 pub fn apply_openai_reasoning(
@@ -402,7 +440,12 @@ pub fn apply_openai_reasoning(
 
     let set_effort_str = |obj: &mut Map<String, Value>, value: &str| {
         if is_responses_api {
-            obj.insert("reasoning".to_string(), json!({ "effort": value }));
+            let mut reasoning = Map::new();
+            reasoning.insert("effort".to_string(), Value::String(value.to_string()));
+            if value != "none" && value != "minimal" {
+                reasoning.insert("summary".to_string(), Value::String("auto".to_string()));
+            }
+            obj.insert("reasoning".to_string(), Value::Object(reasoning));
         } else {
             obj.insert("reasoning_effort".to_string(), Value::String(value.to_string()));
         }

@@ -9,12 +9,13 @@ use serde_json::{json, Value};
 
 use crate::{
     chat_formatter::{
-        AnthropicChatFormatter, ChatFormatter, LlmMessage, OpenAIChatFormatter,
+        AnthropicChatFormatter, ChatFormatter, ChatRequestOptions, LlmMessage, OpenAIChatFormatter,
         OpenAIResponsesFormatter,
     },
-    common::http_client::try_create_provider_http_client,
+    common::http_client::{sanitize_secret_text, try_create_provider_http_client},
     model_registry::{apply_overrides, resolve_spec, usable_window, ModelSpec, TokenizerFamily},
-    provider_adapter::{build_headers, get_base_url, resolve_api_style},
+    provider_adapter::{build_headers, collect_sensitive_values, get_base_url, resolve_api_style},
+    reasoning::ReasoningEffort,
     token_counter::{count_chat_messages, count_tools_tokens, estimate_stored_message},
     traits::{EventEmitter, SessionStore, StoredMessage},
 };
@@ -91,8 +92,9 @@ fn new_id() -> String {
 
 const RETRY_DELAYS_MS: &[u64] = &[1_000, 3_000, 8_000];
 const RETRY_JITTER_MS: u64 = 250;
+const MAX_RETRY_AFTER_MS: u64 = 30_000;
 const RETRYABLE_ERROR_TYPES: &[&str] =
-    &["rate_limit_exceeded", "insufficient_quota", "service_unavailable", "overloaded_error"];
+    &["rate_limit_exceeded", "service_unavailable", "overloaded_error"];
 
 fn classify_error(body: &str) -> Option<String> {
     let v: Value = serde_json::from_str(body).ok()?;
@@ -103,13 +105,22 @@ fn is_retryable(err_type: &str) -> bool {
     RETRYABLE_ERROR_TYPES.contains(&err_type)
 }
 
+pub(crate) fn parse_retry_after_ms(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    let raw = headers.get(reqwest::header::RETRY_AFTER)?.to_str().ok()?.trim();
+    let secs = raw.parse::<f64>().ok()?;
+    if !secs.is_finite() || secs <= 0.0 {
+        return None;
+    }
+    Some(((secs * 1_000.0) as u64).clamp(250, MAX_RETRY_AFTER_MS))
+}
+
 async fn jittered_sleep_ms(base_ms: u64) {
     let jitter = rand::thread_rng().gen_range(-(RETRY_JITTER_MS as i64)..=RETRY_JITTER_MS as i64);
     let delay = (base_ms as i64 + jitter).max(0) as u64;
     tokio::time::sleep(Duration::from_millis(delay)).await;
 }
 
-/// POST to /chat/completions with retry logic.  Used by `summarize_with_llm`
+/// POST to /chat/completions with retry logic. Used by `summarize_with_llm`
 /// and the agent loop's compaction pipeline.
 pub async fn post_chat_completions_compact(
     http_client: &reqwest::Client,
@@ -117,7 +128,7 @@ pub async fn post_chat_completions_compact(
     headers: reqwest::header::HeaderMap,
     body: Value,
 ) -> Result<reqwest::Response, String> {
-    post_compact(http_client, base_url, "/chat/completions", headers, body).await
+    post_compact(http_client, base_url, "/chat/completions", headers, body, &[]).await
 }
 
 async fn post_compact(
@@ -126,34 +137,41 @@ async fn post_compact(
     chat_path: &str,
     headers: reqwest::header::HeaderMap,
     body: Value,
+    secrets: &[String],
 ) -> Result<reqwest::Response, String> {
+    let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
     let url = format!("{}{}", base_url.trim_end_matches('/'), chat_path);
     let mut last_err = String::from("LLM request failed");
-    for (attempt, &delay) in RETRY_DELAYS_MS.iter().enumerate() {
+    let max_attempts = RETRY_DELAYS_MS.len();
+    for (attempt, &backoff_ms) in RETRY_DELAYS_MS.iter().enumerate() {
         let resp = http_client.post(&url).headers(headers.clone()).json(&body).send().await;
-        match resp {
+        let retry_delay_ms = match resp {
             Ok(r) => {
                 if r.status().is_success() {
                     return Ok(r);
                 }
                 let status = r.status();
+                let retry_after = parse_retry_after_ms(r.headers());
                 let text = r.text().await.unwrap_or_default();
                 let err_type = classify_error(&text).unwrap_or_default();
-                let retryable =
-                    status.as_u16() == 429 || status.as_u16() == 503 || is_retryable(&err_type);
-                last_err = format!("LLM HTTP {}: {}", status, text);
-                if !retryable || attempt >= RETRY_DELAYS_MS.len() {
+                let retryable = matches!(status.as_u16(), 429 | 500 | 502 | 503 | 504)
+                    || is_retryable(&err_type);
+                last_err =
+                    sanitize_secret_text(&format!("LLM HTTP {}: {}", status, text), &secret_refs);
+                if !retryable || attempt + 1 >= max_attempts {
                     return Err(last_err);
                 }
+                retry_after.unwrap_or(backoff_ms)
             },
             Err(e) => {
-                last_err = format!("LLM request error: {}", e);
-                if attempt >= RETRY_DELAYS_MS.len() {
+                last_err = sanitize_secret_text(&format!("LLM request error: {}", e), &secret_refs);
+                if attempt + 1 >= max_attempts {
                     return Err(last_err);
                 }
+                backoff_ms
             },
-        }
-        jittered_sleep_ms(delay).await;
+        };
+        jittered_sleep_ms(retry_delay_ms).await;
     }
     Err(last_err)
 }
@@ -181,23 +199,29 @@ pub fn evaluate(messages: &[StoredMessage], spec: &ModelSpec) -> CompactDecision
     CompactDecision { capacity, trigger_at, should_compact: used >= trigger_at }
 }
 
+/// Evaluate whether the message list (including optional system prompt and
+/// tool definitions) has crossed the compaction trigger threshold.
+pub fn evaluate_with_overhead(
+    messages: &[StoredMessage],
+    system_prompt: Option<&str>,
+    tools: Option<&Value>,
+    spec: &ModelSpec,
+) -> CompactDecision {
+    let used = count_projected_tokens(messages, system_prompt, tools, spec);
+    let capacity = usable_window(spec);
+    let trigger_at = compact_trigger_threshold(spec);
+    CompactDecision { capacity, trigger_at, should_compact: used >= trigger_at }
+}
+
 /// Estimate total tokens for the given message list including system prompt
-/// and tool definitions, using the model's tokenizer.
+/// and tool definitions, using the exact same projection as `build_llm_messages`.
 pub fn count_projected_tokens(
     messages: &[StoredMessage],
     system_prompt: Option<&str>,
     tools: Option<&Value>,
     spec: &ModelSpec,
 ) -> usize {
-    let mut chat_msgs: Vec<Value> = Vec::new();
-    if let Some(sp) = system_prompt {
-        if !sp.is_empty() {
-            chat_msgs.push(json!({"role": "system", "content": sp}));
-        }
-    }
-    for m in messages {
-        chat_msgs.push(json!({"role": m.role, "content": m.content}));
-    }
+    let chat_msgs = crate::loop_runner::project_messages(messages, system_prompt);
     let msg_tokens = count_chat_messages(&chat_msgs, spec);
     let tool_tokens = tools.map(|t| count_tools_tokens(t, spec)).unwrap_or(0);
     msg_tokens + tool_tokens
@@ -221,18 +245,24 @@ pub fn resolve_model_spec(settings: &Value) -> ModelSpec {
 /// context-usage percentage from jumping when the model picker is changed
 /// or when settings are partially reloaded, which previously produced the
 /// observed 62% -> 60% regression mid-loop.
-static SESSION_TOKENIZER_CACHE: OnceLock<Mutex<HashMap<String, TokenizerFamily>>> = OnceLock::new();
+static SESSION_TOKENIZER_CACHE: OnceLock<Mutex<HashMap<String, (String, TokenizerFamily)>>> =
+    OnceLock::new();
+const MAX_TOKENIZER_CACHE_ENTRIES: usize = 256;
 
 pub fn resolve_model_spec_for_session(session_id: &str, settings: &Value) -> ModelSpec {
     let mut spec = resolve_model_spec(settings);
     let cache = SESSION_TOKENIZER_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut map = cache.lock().expect("tokenizer cache poisoned");
+    let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let model_key = spec.model_id.clone();
     match map.get(session_id) {
-        Some(locked) => {
+        Some((cached_model, locked)) if cached_model == &model_key => {
             spec.tokenizer = *locked;
         },
-        None => {
-            map.insert(session_id.to_string(), spec.tokenizer);
+        _ => {
+            if map.len() >= MAX_TOKENIZER_CACHE_ENTRIES {
+                map.clear();
+            }
+            map.insert(session_id.to_string(), (model_key, spec.tokenizer));
         },
     }
     spec
@@ -294,22 +324,77 @@ pub fn target_split_keeping_pairs(messages: &[StoredMessage], keep_pairs: usize)
     0
 }
 
-/// Filter `StoredMessage` list to keep only messages from the last compact
-/// boundary onward.  Pre-compaction messages are summarized and represented
-/// by the boundary's system message — including them in the LLM request
-/// would duplicate context.  Old messages stay in the DB for history/audit.
+pub(crate) fn is_compact_boundary_entry(role: &str, content: &str) -> bool {
+    role == "system"
+        && serde_json::from_str::<Value>(content)
+            .ok()
+            .and_then(|v| v.get("_compact_boundary").and_then(|b| b.as_bool()))
+            .unwrap_or(false)
+}
+
+fn boundary_compacted_through_id(content: &str) -> Option<String> {
+    serde_json::from_str::<Value>(content)
+        .ok()
+        .and_then(|v| v.get("compacted_through_id").and_then(|x| x.as_str()).map(str::to_owned))
+        .filter(|s| !s.is_empty())
+}
+
+/// Filter `StoredMessage` list to keep the latest compact boundary followed by
+/// all messages after its `compacted_through_id` cursor (preserving kept recent
+/// turns that were written before the boundary row was appended). Legacy
+/// boundaries without `compacted_through_id` fall back to slicing from the
+/// boundary index onward.
 pub fn filter_to_post_boundary(messages: Vec<StoredMessage>) -> Vec<StoredMessage> {
-    let last_boundary = messages.iter().rposition(|msg| {
-        msg.role == "system"
-            && serde_json::from_str::<Value>(&msg.content)
-                .ok()
-                .and_then(|v| v.get("_compact_boundary").and_then(|b| b.as_bool()))
-                .unwrap_or(false)
-    });
-    match last_boundary {
-        Some(idx) => messages[idx..].to_vec(),
-        None => messages,
+    let Some(last_idx) =
+        messages.iter().rposition(|msg| is_compact_boundary_entry(&msg.role, &msg.content))
+    else {
+        return messages;
+    };
+    if let Some(through_id) = boundary_compacted_through_id(&messages[last_idx].content) {
+        if let Some(cut_idx) = messages.iter().position(|msg| msg.id == through_id) {
+            let mut active = Vec::with_capacity(messages.len().saturating_sub(cut_idx));
+            active.push(messages[last_idx].clone());
+            for (idx, msg) in messages.into_iter().enumerate() {
+                if idx <= cut_idx || idx == last_idx {
+                    continue;
+                }
+                if is_compact_boundary_entry(&msg.role, &msg.content) {
+                    continue;
+                }
+                active.push(msg);
+            }
+            return active;
+        }
     }
+    messages[last_idx..].to_vec()
+}
+
+/// Tuple variant of [`filter_to_post_boundary`] shared with `loop_runner`.
+pub(crate) fn filter_tuples_to_post_boundary(
+    messages: Vec<(String, String, String)>,
+) -> Vec<(String, String, String)> {
+    let Some(last_idx) =
+        messages.iter().rposition(|(_, role, content)| is_compact_boundary_entry(role, content))
+    else {
+        return messages;
+    };
+    if let Some(through_id) = boundary_compacted_through_id(&messages[last_idx].2) {
+        if let Some(cut_idx) = messages.iter().position(|(id, _, _)| id == &through_id) {
+            let mut active = Vec::with_capacity(messages.len().saturating_sub(cut_idx));
+            active.push(messages[last_idx].clone());
+            for (idx, msg) in messages.into_iter().enumerate() {
+                if idx <= cut_idx || idx == last_idx {
+                    continue;
+                }
+                if is_compact_boundary_entry(&msg.1, &msg.2) {
+                    continue;
+                }
+                active.push(msg);
+            }
+            return active;
+        }
+    }
+    messages[last_idx..].to_vec()
 }
 
 // ---------------------------------------------------------------------------
@@ -356,7 +441,20 @@ pub async fn summarize_with_llm(
         _ => &openai_formatter,
     };
     let model = settings.get("model").and_then(|v| v.as_str()).unwrap_or("gpt-4o-mini");
-    let user_msg_text = serde_json::to_string(&chat_msgs).unwrap_or_default();
+    let spec = resolve_model_spec(settings);
+    // Keep summarization payload safely inside the model's input window (~70% usable chars).
+    let max_input_chars = usable_window(&spec).saturating_mul(2).clamp(16_000, 400_000);
+    let mut user_msg_text = serde_json::to_string(&chat_msgs).unwrap_or_default();
+    if user_msg_text.len() > max_input_chars {
+        let half = max_input_chars / 2;
+        let head_end = user_msg_text.floor_char_boundary(half);
+        let tail_start = user_msg_text.ceil_char_boundary(user_msg_text.len().saturating_sub(half));
+        user_msg_text = format!(
+            "{}\n...[middle truncated for compaction]...\n{}",
+            &user_msg_text[..head_end],
+            &user_msg_text[tail_start..]
+        );
+    }
     let llm_messages = vec![LlmMessage {
         role: "user".into(),
         text_content: user_msg_text,
@@ -365,14 +463,30 @@ pub async fn summarize_with_llm(
         thinking: None,
         thinking_blocks: None,
     }];
-    let body =
-        formatter.build_request(model, Some(COMPACT_SYSTEM_PROMPT), &llm_messages, None, false);
+    let mut options = ChatRequestOptions::from_settings(settings);
+    options.reasoning_effort = ReasoningEffort::Off;
+    options.max_output_tokens = Some(options.max_output_tokens.unwrap_or(2_048).min(4_096));
+    options.enable_prompt_cache = false;
+    options.include_usage = false;
+    let body = formatter.build_request_with_options(
+        model,
+        Some(COMPACT_SYSTEM_PROMPT),
+        &llm_messages,
+        None,
+        false,
+        &options,
+    );
 
     let base_url = get_base_url(settings);
     let headers = build_headers(settings)?;
     let http_client = try_create_provider_http_client(settings)?;
-    let resp = post_compact(&http_client, &base_url, formatter.chat_path(), headers, body).await?;
-    let payload: Value = resp.json().await.map_err(|e| e.to_string())?;
+    let secrets = collect_sensitive_values(settings);
+    let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+    let resp =
+        post_compact(&http_client, &base_url, formatter.chat_path(), headers, body, &secrets)
+            .await?;
+    let payload: Value =
+        resp.json().await.map_err(|e| sanitize_secret_text(&e.to_string(), &secret_refs))?;
     let summary = formatter.extract_non_streaming_text(&payload);
     let summary = summary.trim().to_owned();
     if summary.is_empty() {
@@ -391,19 +505,51 @@ pub fn build_boundary_payload(
     post_tokens: usize,
     trigger: &str,
 ) -> String {
+    build_boundary_payload_with_cursor(summary, pre_tokens, post_tokens, trigger, None)
+}
+
+pub fn build_boundary_payload_with_cursor(
+    summary: &str,
+    pre_tokens: usize,
+    post_tokens: usize,
+    trigger: &str,
+    compacted_through_id: Option<&str>,
+) -> String {
     let compacted_at = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0);
-    json!({
+    let mut obj = json!({
         "_compact_boundary": true,
         "trigger": trigger,
         "summary": summary,
         "pre_tokens": pre_tokens,
         "post_tokens": post_tokens,
         "compacted_at": compacted_at,
-    })
-    .to_string()
+    });
+    if let Some(id) = compacted_through_id.filter(|s| !s.is_empty()) {
+        obj["compacted_through_id"] = Value::String(id.to_owned());
+    }
+    obj.to_string()
+}
+
+struct CompactingPhaseGuard<'a, E: EventEmitter> {
+    emitter: Option<&'a E>,
+    session_id: String,
+}
+
+impl<E: EventEmitter> Drop for CompactingPhaseGuard<'_, E> {
+    fn drop(&mut self) {
+        if let Some(emitter) = self.emitter {
+            emitter.emit(
+                "agent-loop-compacting",
+                json!({
+                    "session_id": self.session_id,
+                    "phase": "end",
+                }),
+            );
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -442,16 +588,16 @@ async fn run_compact_inner<S: SessionStore, E: EventEmitter>(
     trigger: &str,
     force: bool,
 ) -> Result<Option<CompactionInfo>, String> {
-    // Manual compaction loads ALL session messages, ignoring existing
-    // compaction boundaries, to compact the full conversation.
-    // Auto compaction only loads from the last boundary onward.
-    let messages = if force {
+    let raw_messages = if force {
         store.load_all_messages(session_id).await?
     } else {
         store.load_messages_for_compact(session_id).await?
     };
+    let messages = filter_to_post_boundary(raw_messages);
     let spec = resolve_model_spec_for_session(session_id, settings);
-    let decision = evaluate(&messages, &spec);
+    let system_prompt = settings.get("systemPrompt").and_then(|v| v.as_str());
+    let tools = settings.get("tools");
+    let decision = evaluate_with_overhead(&messages, system_prompt, tools, &spec);
     if !force && !decision.should_compact {
         return Ok(None);
     }
@@ -491,10 +637,7 @@ async fn run_compact_inner<S: SessionStore, E: EventEmitter>(
     }
 
     let to_summarize = &messages[..split];
-    let pre_tokens: usize =
-        to_summarize.iter().map(|m| estimate_stored_message(&m.role, &m.content, &spec)).sum();
-    let post_tokens: usize =
-        messages[split..].iter().map(|m| estimate_stored_message(&m.role, &m.content, &spec)).sum();
+    let pre_tokens = count_projected_tokens(&messages, system_prompt, tools, &spec);
 
     if let Some(emitter) = emitter {
         emitter.emit(
@@ -505,18 +648,21 @@ async fn run_compact_inner<S: SessionStore, E: EventEmitter>(
             }),
         );
     }
-    let summary_result = summarize_with_llm(to_summarize, settings).await;
-    if let Some(emitter) = emitter {
-        emitter.emit(
-            "agent-loop-compacting",
-            json!({
-                "session_id": session_id,
-                "phase": "end",
-            }),
-        );
-    }
-    let summary = summary_result?;
-    let payload = build_boundary_payload(&summary, pre_tokens, post_tokens, trigger);
+    let _phase_guard = CompactingPhaseGuard { emitter, session_id: session_id.to_string() };
+    let summary = summarize_with_llm(to_summarize, settings).await?;
+    drop(_phase_guard);
+
+    let compacted_through_id = to_summarize.last().map(|m| m.id.as_str());
+    let summary_tokens = estimate_stored_message("system", &summary, &spec);
+    let kept_tokens = count_projected_tokens(&messages[split..], system_prompt, tools, &spec);
+    let post_tokens = summary_tokens + kept_tokens;
+    let payload = build_boundary_payload_with_cursor(
+        &summary,
+        pre_tokens,
+        post_tokens,
+        trigger,
+        compacted_through_id,
+    );
     let ids_to_remove: Vec<String> = to_summarize.iter().map(|m| m.id.clone()).collect();
     let removed_count = ids_to_remove.len();
     insert_compact_boundary(store, session_id, &ids_to_remove, &payload).await?;
@@ -681,5 +827,69 @@ mod tests {
                 .unwrap();
         assert_eq!(summary, "First\nSecond");
         server.join().unwrap();
+    }
+
+    #[test]
+    fn post_boundary_cursor_keeps_recent_turns_and_drops_compacted_prefix() {
+        let msgs = vec![
+            StoredMessage { id: "m1".into(), role: "user".into(), content: "old 1".into() },
+            StoredMessage { id: "m2".into(), role: "assistant".into(), content: "old 2".into() },
+            StoredMessage { id: "m3".into(), role: "user".into(), content: "kept 1".into() },
+            StoredMessage { id: "m4".into(), role: "assistant".into(), content: "kept 2".into() },
+            StoredMessage {
+                id: "b1".into(),
+                role: "system".into(),
+                content: build_boundary_payload_with_cursor(
+                    "summary of m1..m2",
+                    500,
+                    80,
+                    "auto",
+                    Some("m2"),
+                ),
+            },
+            StoredMessage { id: "m5".into(), role: "user".into(), content: "new turn".into() },
+        ];
+        let tuples: Vec<(String, String, String)> =
+            msgs.iter().map(|m| (m.id.clone(), m.role.clone(), m.content.clone())).collect();
+        let post = filter_to_post_boundary(msgs);
+        let ids: Vec<&str> = post.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, vec!["b1", "m3", "m4", "m5"]);
+
+        let post_tuples = filter_tuples_to_post_boundary(tuples);
+        let tuple_ids: Vec<&str> = post_tuples.iter().map(|(id, _, _)| id.as_str()).collect();
+        assert_eq!(tuple_ids, vec!["b1", "m3", "m4", "m5"]);
+    }
+
+    #[test]
+    fn evaluate_with_overhead_does_not_retrigger_after_compacting() {
+        let spec = ModelSpec {
+            model_id: "gpt-4o".into(),
+            context_window: 16_000,
+            output_reserve: 4_000,
+            tokenizer: TokenizerFamily::OpenAiO200k,
+        };
+        let huge_old = "x ".repeat(8_000);
+        let msgs = vec![
+            StoredMessage { id: "m1".into(), role: "user".into(), content: huge_old },
+            StoredMessage { id: "m2".into(), role: "user".into(), content: "kept turn".into() },
+            StoredMessage {
+                id: "b1".into(),
+                role: "system".into(),
+                content: build_boundary_payload_with_cursor(
+                    "concise summary",
+                    9000,
+                    120,
+                    "auto",
+                    Some("m1"),
+                ),
+            },
+        ];
+        let post = filter_to_post_boundary(msgs);
+        assert_eq!(post.len(), 2);
+        let decision = evaluate_with_overhead(&post, Some("System prompt"), None, &spec);
+        assert!(
+            !decision.should_compact,
+            "post-boundary messages should not immediately re-trigger compaction"
+        );
     }
 }

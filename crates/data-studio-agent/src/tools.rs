@@ -55,7 +55,7 @@ pub fn get_all_tools() -> Result<String, String> {
 /// Used in parse-failure error messages to help the LLM self-correct.
 /// Returns `None` when the tool has no required parameters or does not exist.
 pub fn get_tool_required_params(tool_name: &str) -> Option<String> {
-    let reg = crate::capabilities::registry::registry();
+    let reg = crate::capabilities::registry::try_registry()?;
     let cap = reg.get(tool_name)?;
     let params = cap.input_schema.get("properties")?.as_object()?;
     let required = cap

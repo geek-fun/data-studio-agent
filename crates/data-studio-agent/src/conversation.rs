@@ -17,8 +17,8 @@ use tokio::sync::Mutex as AsyncMutex;
 
 use crate::{
     compact::{
-        count_projected_tokens, evaluate, filter_to_post_boundary, resolve_model_spec_for_session,
-        run_compact_with_events,
+        count_projected_tokens, evaluate_with_overhead, filter_to_post_boundary,
+        resolve_model_spec_for_session, run_compact_with_events,
     },
     traits::{EventEmitter, SessionStore, StoredMessage},
 };
@@ -59,7 +59,11 @@ fn release_inflight(session_id: &str) {
 /// compaction attempts.
 pub fn lock_for(session_id: &str) -> Arc<AsyncMutex<()>> {
     let map_mu = SESSION_COMPACT_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut map = map_mu.lock().expect("compact lock map poisoned");
+    let mut map = map_mu.lock().unwrap_or_else(|e| e.into_inner());
+    // Evict unreferenced entries when the lock table grows large.
+    if map.len() > 256 {
+        map.retain(|_, lock| Arc::strong_count(lock) > 1);
+    }
     map.entry(session_id.to_string()).or_insert_with(|| Arc::new(AsyncMutex::new(()))).clone()
 }
 
@@ -113,11 +117,10 @@ async fn emit_usage<S: SessionStore, E: EventEmitter>(
     };
     let visible = filter_to_post_boundary(messages);
     let spec = resolve_model_spec_for_session(session_id, settings);
-    let decision = evaluate(&visible, &spec);
     let system_prompt = settings.get("systemPrompt").and_then(|v| v.as_str());
     let tools = settings.get("tools");
     let used_tokens = count_projected_tokens(&visible, system_prompt, tools, &spec);
-    let should_compact = used_tokens >= decision.trigger_at;
+    let decision = evaluate_with_overhead(&visible, system_prompt, tools, &spec);
     emitter.emit(
         "agent-context-usage",
         json!({
@@ -127,7 +130,7 @@ async fn emit_usage<S: SessionStore, E: EventEmitter>(
             "context_window": spec.context_window,
             "output_reserve": spec.output_reserve,
             "trigger_at": decision.trigger_at,
-            "should_compact": should_compact,
+            "should_compact": decision.should_compact,
             "model": spec.model_id,
         }),
     );
@@ -169,8 +172,11 @@ pub async fn needs_compact<S: SessionStore>(store: &S, session_id: &str, setting
     if !has_compactable_content_since_boundary(&messages) {
         return false;
     }
+    let visible = filter_to_post_boundary(messages);
     let spec = resolve_model_spec_for_session(session_id, settings);
-    evaluate(&messages, &spec).should_compact
+    let system_prompt = settings.get("systemPrompt").and_then(|v| v.as_str());
+    let tools = settings.get("tools");
+    evaluate_with_overhead(&visible, system_prompt, tools, &spec).should_compact
 }
 
 // ---------------------------------------------------------------------------

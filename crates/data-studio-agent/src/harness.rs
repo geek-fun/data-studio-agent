@@ -45,6 +45,7 @@ pub enum ErrorCategory {
     Network,
     NotFound,
     RateLimit,
+    ContextLength,
     Server,
     InvalidConfig,
 }
@@ -69,18 +70,91 @@ pub struct ModelProbeResult {
     pub error_category: Option<ErrorCategory>,
 }
 
-fn classify_http_status(status: reqwest::StatusCode) -> ErrorCategory {
+pub fn is_context_length_error(body: &str) -> bool {
+    let lower = body.to_ascii_lowercase();
+    lower.contains("context_length_exceeded")
+        || lower.contains("maximum context length")
+        || lower.contains("prompt is too long")
+        || lower.contains("context window")
+        || lower.contains("too many tokens")
+        || lower.contains("exceeds the model's maximum context")
+        || lower.contains("request too large")
+}
+
+pub fn classify_http_error(status: reqwest::StatusCode, body: &str) -> ErrorCategory {
+    if status.as_u16() == 400 && is_context_length_error(body) {
+        return ErrorCategory::ContextLength;
+    }
+    if status.as_u16() == 413 {
+        return ErrorCategory::ContextLength;
+    }
+    classify_http_status(status)
+}
+
+pub fn classify_error_message(message: &str) -> ErrorCategory {
+    if is_context_length_error(message) {
+        return ErrorCategory::ContextLength;
+    }
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("401")
+        || lower.contains("403")
+        || lower.contains("authentication_error")
+        || lower.contains("invalid api key")
+        || lower.contains("unauthorized")
+    {
+        return ErrorCategory::Auth;
+    }
+    if lower.contains("429")
+        || lower.contains("rate_limit")
+        || lower.contains("too many requests")
+        || lower.contains("overloaded")
+    {
+        return ErrorCategory::RateLimit;
+    }
+    if lower.contains("proxy") || lower.contains("socks") {
+        return ErrorCategory::Proxy;
+    }
+    if lower.contains("certificate")
+        || lower.contains("tls")
+        || lower.contains("ssl")
+        || lower.contains("handshake")
+        || lower.contains("unknownissuer")
+    {
+        return ErrorCategory::Tls;
+    }
+    if lower.contains("timed out") || lower.contains("timeout") {
+        return ErrorCategory::Timeout;
+    }
+    if lower.contains("404") || lower.contains("model_not_found") {
+        return ErrorCategory::NotFound;
+    }
+    if lower.contains("500")
+        || lower.contains("502")
+        || lower.contains("503")
+        || lower.contains("504")
+        || lower.contains("service_unavailable")
+    {
+        return ErrorCategory::Server;
+    }
+    if lower.contains("400") || lower.contains("invalid_request") || lower.contains("422") {
+        return ErrorCategory::InvalidConfig;
+    }
+    ErrorCategory::Network
+}
+
+pub(crate) fn classify_http_status(status: reqwest::StatusCode) -> ErrorCategory {
     match status.as_u16() {
         401 | 403 => ErrorCategory::Auth,
         404 | 405 => ErrorCategory::NotFound,
         429 => ErrorCategory::RateLimit,
         400 | 422 => ErrorCategory::InvalidConfig,
+        413 => ErrorCategory::ContextLength,
         500..=599 => ErrorCategory::Server,
         _ => ErrorCategory::Network,
     }
 }
 
-fn classify_reqwest_error(err: &reqwest::Error) -> ErrorCategory {
+pub(crate) fn classify_reqwest_error(err: &reqwest::Error) -> ErrorCategory {
     if err.is_timeout() {
         return ErrorCategory::Timeout;
     }
@@ -695,6 +769,7 @@ pub async fn probe_llm_model(settings: &Value, model: &str, timeout_ms: u64) -> 
         max_output_tokens: Some(16),
         reasoning_effort: ReasoningEffort::Auto,
         supports_reasoning_override: None,
+        ..ChatRequestOptions::default()
     };
     let body = formatter.build_request_with_options(
         trimmed_model,

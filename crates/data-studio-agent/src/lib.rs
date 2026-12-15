@@ -3,6 +3,7 @@ pub mod chat_formatter;
 pub mod common;
 pub mod compact;
 pub mod conversation;
+pub mod events;
 pub mod harness;
 pub mod loop_runner;
 pub mod loop_runner_support;
