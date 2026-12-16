@@ -4,14 +4,16 @@
 
 本插件打包了 [Data Studio MCP server](https://www.npmjs.com/package/@geek-fun/data-studio-mcp)(117 个 `data_studio__*` 工具)与 agent 使用指引。
 
-- **SQL**(经 [sqlkit](https://github.com/geek-fun/sqlkit)):70+ 种数据库(PostgreSQL、MySQL、SQL Server、Oracle、SQLite、DuckDB、ClickHouse、Snowflake、BigQuery 等)。
-- **NoSQL**(经 [dockit](https://github.com/geek-fun/dockit)):Elasticsearch、OpenSearch、MongoDB、DynamoDB。
+- **SQL**(经 [SqlKit](https://github.com/geek-fun/sqlkit)):68 种连接配置(PostgreSQL、MySQL、SQL Server、Oracle、SQLite、DuckDB、ClickHouse、Snowflake、BigQuery 等)。
+- **NoSQL**(经 [DocKit](https://github.com/geek-fun/dockit)):Elasticsearch、OpenSearch、MongoDB、DynamoDB。
 
 English documentation in [README.md](README.md)。
 
 ## 前置条件
 
-1. 安装并启动 [dockit](https://github.com/geek-fun/dockit) 和/或 [sqlkit](https://github.com/geek-fun/sqlkit),并添加数据库连接。
+MCP 包开源。在 SqlKit 或 DocKit 中启用本地桥接需要登录具有 [GEEKFUN Data Studio 旗舰版或 7 天试用权限](https://www.geekfun.club/zh/pricing)的账号。首次使用建议只授权一个只读开发连接。
+
+1. 安装并启动 [DocKit](https://github.com/geek-fun/dockit) 和/或 [SqlKit](https://github.com/geek-fun/sqlkit),并添加数据库连接。
 2. 保持桌面应用 **Settings → MCP Bridge → Auto-start** 开启(默认开启)。
 3. PATH 中需有 Node.js ≥ 18(MCP server 通过 `npx -y @geek-fun/data-studio-mcp@0.1.12` 启动)。
 
