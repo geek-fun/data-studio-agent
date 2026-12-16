@@ -17,7 +17,7 @@
 [![Glama MCP Server](https://glama.ai/mcp/servers/geek-fun/data-studio-agent/badges/score.svg)](https://glama.ai/mcp/servers/geek-fun/data-studio-agent)
 
 <p>
-  <img src="https://img.shields.io/badge/SQL-70%2B%20databases%20via%20SqlKit-336791"/>
+  <img src="https://img.shields.io/badge/SQL-68%20connection%20profiles%20via%20SqlKit-336791"/>
   <img src="https://img.shields.io/badge/NoSQL-Elasticsearch%20%7C%20OpenSearch%20%7C%20MongoDB%20%7C%20DynamoDB-47A248"/>
   <img src="https://img.shields.io/badge/MCP-000000&logo=modelcontextprotocol&logoColor=white"/>
   <img src="https://img.shields.io/badge/Claude%20Code%20%7C%20Cursor%20%7C%20OpenCode%20%7C%20Codex%20%7C%20Cline-7C3AED"/>
@@ -27,7 +27,7 @@
   <img src="docs/images/data-studio-terminal.gif" alt="自然言語でデータベースに問いかける — ライブデモ" width="720"/>
 </p>
 
-[📖 プロダクトページ](https://www.geekfun.club/products/data-studio-agent/) · [npm](https://www.npmjs.com/package/@geek-fun/data-studio-mcp) · [dockit](https://github.com/geek-fun/dockit) · [sqlkit](https://github.com/geek-fun/sqlkit) · [リリース](https://github.com/geek-fun/data-studio-agent/releases)
+[📖 プロダクトページ](https://www.geekfun.club/products/data-studio-agent/) · [npm](https://www.npmjs.com/package/@geek-fun/data-studio-mcp) · [DocKit](https://github.com/geek-fun/dockit) · [SqlKit](https://github.com/geek-fun/sqlkit) · [リリース](https://github.com/geek-fun/data-studio-agent/releases)
 
 [English](README.md) · [简体中文](README_zh.md) · [Português (BR)](README_pt-BR.md) · 日本語 · [한국어](README_ko.md) · [Español](README_es.md)
 
@@ -35,9 +35,9 @@
 
 ---
 
-このリポジトリには **Data Studio MCP Server** が含まれています。これは [Model Context Protocol](https://modelcontextprotocol.io/) サーバーであり、[dockit](https://github.com/geek-fun/dockit) および [sqlkit](https://github.com/geek-fun/sqlkit) デスクトップアプリを通じて、AIコーディングエージェントにデータベースへの直接アクセスを提供します。
+このリポジトリには **Data Studio MCP Server** が含まれています。これは [Model Context Protocol](https://modelcontextprotocol.io/) サーバーであり、[DocKit](https://github.com/geek-fun/dockit) および [SqlKit](https://github.com/geek-fun/sqlkit) デスクトップアプリを通じて、AIコーディングエージェントにデータベースへの直接アクセスを提供します。
 
-- **SQL**（sqlkit経由）：**70以上のデータベース**（PostgreSQL、MySQL、SQL Server、Oracle、SQLite、DuckDB、ClickHouse、Snowflake、BigQuery など）
+- **SQL**（sqlkit経由）：**68 種類の接続プロファイル**（PostgreSQL、MySQL、SQL Server、Oracle、SQLite、DuckDB、ClickHouse、Snowflake、BigQuery など）
 - **NoSQL**（dockit経由）：Elasticsearch、OpenSearch、MongoDB、DynamoDB
 
 ## 特徴
@@ -52,7 +52,9 @@
 
 ### 1. 前提条件
 
-[dockit](https://github.com/geek-fun/dockit) と [sqlkit](https://github.com/geek-fun/sqlkit) をインストールして起動し、データベース接続を追加して、**設定 → MCP Bridge → 自動起動** が有効になっていることを確認してください（デフォルトで有効です）。SQL + NoSQL の完全なツールセットを使うには、両方のアプリをインストールしてください。
+MCP パッケージはオープンソースです。SqlKit または DocKit でブリッジを有効にするには [GEEKFUN Data Studio Ultimate または 7 日間の無料体験](https://www.geekfun.club/ja/pricing)が必要です。まずは開発用の接続を読み取り専用で許可してください。
+
+[DocKit](https://github.com/geek-fun/dockit) と [SqlKit](https://github.com/geek-fun/sqlkit) をインストールして起動し、データベース接続を追加して、**設定 → MCP Bridge → 自動起動** が有効になっていることを確認してください（デフォルトで有効です）。SQL + NoSQL の完全なツールセットを使うには、両方のアプリをインストールしてください。
 
 ### 2. MCPサーバーをインストール
 
@@ -169,10 +171,10 @@ dockit/sqlkit で **設定 → MCP Bridge** を開き、エージェントが実
 
 ## エンタープライズグレードのセキュリティ
 
-LLMはあなたのデータへ広範なアクセスを行いますが、資格情報を見ることはありません。ポリシーモデルがすべての機能をリスクレベルで管理します。
+アプリは接続ごとの権限に基づきツールの要求を確認します。
 
-- **資格情報はアプリの外に出ません。** LLMが見られるのは不透明な `connection_id` だけです。実際の資格情報は dockit/sqlkit の内部で解決され、MCPの境界を越えることはありません。パスワードやキーはあなたのマシン上、アプリの中に留まります。
-- **IDベースのリソースアクセス。** エージェントは接続IDによってのみデータベースにアクセスします。資格情報はプロンプトやツール引数に現れないため、モデルが接続シークレットを取得したり外部に持ち出したりする経路はありません。
+- `connection_id` で接続を選ぶと、アプリがローカルで認証情報を取得します。
+- モデル提供元にスキーマやクエリ結果が送信される場合があります。プロンプトや結果に機密情報を含めないでください。
 - **3段階の権限モデル。** 読み取り専用 / データ読み書き / フルアクセスの各モードが、すべての機能をリスクレベルで制御します。接続ごとの上書きも可能です。任意の接続を読み取り専用にしたり、特定のアクションを許可リストに追加したりできます。
 - **明示的なユーザー確認。** 破壊的な操作（DELETE、DROP、TRUNCATE）はポリシー上 `Ask` として表示されます。クライアントは、破壊的な操作を実行する前にユーザーに明示的な確認を求めます。
 - **アクションレベルのステートメント分類。** SQLは実行前にステートメントの種類（読み取り / 書き込み / 削除 / DDL）ごとに解析・分類されます。書き込み専用ツールはDELETEステートメントを拒否し、削除ツールはDDLを拒否します。
@@ -333,7 +335,7 @@ MCPサーバーは薄いルーティング層です。すべてのデータベ�
 
 ## 開発者向け
 
-このリポジトリには、[dockit](https://github.com/geek-fun/dockit) と [sqlkit](https://github.com/geek-fun/sqlkit) の組み込みアシスタントを支える共通のAIエージェントループ（プロバイダーアダプター、ストリーミング、ツール呼び出し、コンテキスト圧縮）である **data-studio-agent Rustフレームワーク** も含まれています。
+このリポジトリには、[DocKit](https://github.com/geek-fun/dockit) と [SqlKit](https://github.com/geek-fun/sqlkit) の組み込みアシスタントを支える共通のAIエージェントループ（プロバイダーアダプター、ストリーミング、ツール呼び出し、コンテキスト圧縮）である **data-studio-agent Rustフレームワーク** も含まれています。
 
 インストール、アーキテクチャ、統合のガイドは [crates/data-studio-agent/README.md](crates/data-studio-agent/README.md) をご覧ください。
 
