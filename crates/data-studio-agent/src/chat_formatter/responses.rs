@@ -266,13 +266,14 @@ impl ChatFormatter for OpenAIResponsesFormatter {
                 };
                 Ok(StreamDelta { finish_reason, usage, ..StreamDelta::default() })
             },
-            "response.failed" | "error" => {
+            "response.failed" | "response.cancelled" | "error" => {
                 let msg = v
                     .get("response")
                     .and_then(|r| r.get("error"))
                     .or_else(|| v.get("error"))
                     .and_then(|e| e.get("message"))
                     .and_then(Value::as_str)
+                    .or_else(|| v["message"].as_str())
                     .unwrap_or("Unknown Responses API error");
                 Err(format!("OpenAI Responses error: {}", msg))
             },

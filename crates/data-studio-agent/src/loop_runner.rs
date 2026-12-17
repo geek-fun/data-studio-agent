@@ -37,7 +37,7 @@ use crate::{
         run_compact_manual,
     },
     conversation::prepare_for_llm,
-    harness::{classify_error_message, classify_http_error, classify_reqwest_error, ErrorCategory},
+    harness::{classify_error_message, classify_http_error, classify_transport, ErrorCategory},
     loop_runner_support::new_id,
     provider_adapter::{build_headers, collect_sensitive_values, get_base_url, resolve_api_style},
     reasoning::should_replay_reasoning_content,
@@ -421,13 +421,39 @@ impl StreamAccumulator {
         }
     }
 
-    fn finalize_tool_calls(&mut self) {
+    fn finish_stream(&mut self, responses: bool) -> Result<(), StreamError> {
+        let failure = |message: &str| StreamError {
+            message: message.to_owned(),
+            category: ErrorCategory::Server,
+            is_fatal_http: false,
+        };
+        if responses && self.finish_reason.is_empty() {
+            return Err(failure("Responses stream ended before completion"));
+        }
+        if matches!(
+            self.finish_reason.as_str(),
+            "length" | "max_tokens" | "max_output_tokens" | "content_filter"
+        ) {
+            // Preserve partial text and usage for the UI. Never dispatch a truncated call.
+            self.tool_calls_by_index.clear();
+        }
+        if responses
+            && self.tool_calls_by_index.values().any(|call| {
+                call.id.is_empty()
+                    || call.name.is_empty()
+                    || !serde_json::from_str::<Value>(&call.arguments)
+                        .is_ok_and(|args| args.is_object())
+            })
+        {
+            return Err(failure("Incomplete Responses function call"));
+        }
         self.tool_calls = self
             .tool_calls_by_index
             .values()
             .filter(|t| !t.name.is_empty() || !t.id.is_empty())
             .cloned()
             .collect();
+        Ok(())
     }
 }
 
@@ -448,11 +474,13 @@ async fn stream_chat<E: EventEmitter>(
     emitter: &E,
     formatter: &dyn ChatFormatter,
     secrets: &[String],
+    manual_proxy: bool,
     idle_timeout_secs: u64,
     acc: &mut StreamAccumulator,
 ) -> Result<(), StreamError> {
     let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
     let url = format!("{}{}", base_url.trim_end_matches('/'), formatter.chat_path());
+    let responses = formatter.chat_path() == "/responses";
     let mut last_err = StreamError {
         message: String::from("Stream failed"),
         category: ErrorCategory::Network,
@@ -465,7 +493,7 @@ async fn stream_chat<E: EventEmitter>(
         let resp = match resp {
             Ok(r) => r,
             Err(e) => {
-                let category = classify_reqwest_error(&e);
+                let category = classify_transport(&e, manual_proxy);
                 let message =
                     sanitize_secret_text(&format!("LLM request error: {}", e), &secret_refs);
                 let retryable = matches!(category, ErrorCategory::Network | ErrorCategory::Timeout);
@@ -604,7 +632,12 @@ async fn stream_chat<E: EventEmitter>(
                     acc.apply_usage(usage);
                 }
                 if let Some(ref reason) = delta.finish_reason {
-                    acc.finish_reason = reason.clone();
+                    if acc.finish_reason.is_empty() {
+                        acc.finish_reason = reason.clone();
+                    }
+                    if responses {
+                        return false;
+                    }
                 }
             }
             true
@@ -629,7 +662,7 @@ async fn stream_chat<E: EventEmitter>(
             };
             let bytes = chunk.map_err(|e| StreamError {
                 message: sanitize_secret_text(&format!("Stream chunk error: {}", e), &secret_refs),
-                category: classify_reqwest_error(&e),
+                category: classify_transport(&e, manual_proxy),
                 is_fatal_http: false,
             })?;
             buf.extend_from_slice(&bytes);
@@ -652,8 +685,7 @@ async fn stream_chat<E: EventEmitter>(
                 });
             }
             if done {
-                acc.finalize_tool_calls();
-                return Ok(());
+                return acc.finish_stream(responses);
             }
         }
 
@@ -674,8 +706,7 @@ async fn stream_chat<E: EventEmitter>(
                 ),
             });
         }
-        acc.finalize_tool_calls();
-        return Ok(());
+        return acc.finish_stream(responses);
     }
 
     Err(last_err)
@@ -1072,6 +1103,7 @@ async fn run_agent_loop_inner<S: SessionStore, E: EventEmitter>(
                 emitter,
                 formatter,
                 &secrets,
+                settings["proxyMode"] == "manual",
                 stream_idle_timeout_secs,
                 &mut acc,
             );
@@ -1089,61 +1121,27 @@ async fn run_agent_loop_inner<S: SessionStore, E: EventEmitter>(
             }
         };
 
+        if !matches!(outcome, StreamOutcome::Ok)
+            && (!acc.content.is_empty() || !acc.thinking.is_empty())
+        {
+            let partial_id = new_id();
+            let payload =
+                json!({"content": acc.content, "thinking": acc.thinking, "partial": true})
+                    .to_string();
+            inline_append(store, emitter, settings, &partial_id, session_id, "assistant", &payload)
+                .await?;
+            emitter.emit(
+                "agent-loop-step-done",
+                json!({"session_id":session_id,"message_id":partial_id}),
+            );
+        }
         match outcome {
             StreamOutcome::Ok => {
                 consecutive_400_errors = 0;
                 retried_context_overflow = false;
             },
-            StreamOutcome::Cancelled => {
-                if !acc.content.is_empty() || !acc.thinking.is_empty() {
-                    let partial_id = new_id();
-                    let payload = if acc.thinking.is_empty() {
-                        acc.content.clone()
-                    } else {
-                        json!({
-                            "content": acc.content,
-                            "thinking": acc.thinking,
-                            "partial": true,
-                        })
-                        .to_string()
-                    };
-                    let _ = inline_append(
-                        store,
-                        emitter,
-                        settings,
-                        &partial_id,
-                        session_id,
-                        "assistant",
-                        &payload,
-                    )
-                    .await;
-                    emitter.emit(
-                        "agent-loop-step-done",
-                        json!({"session_id": session_id, "message_id": partial_id}),
-                    );
-                }
-                return Err("cancelled".to_string());
-            },
+            StreamOutcome::Cancelled => return Err("cancelled".into()),
             StreamOutcome::WallClockExceeded => {
-                if !acc.content.is_empty() || !acc.thinking.is_empty() {
-                    let partial_id = new_id();
-                    let payload = if acc.thinking.is_empty() {
-                        acc.content.clone()
-                    } else {
-                        json!({ "content": acc.content, "thinking": acc.thinking, "partial": true })
-                            .to_string()
-                    };
-                    let _ = inline_append(
-                        store,
-                        emitter,
-                        settings,
-                        &partial_id,
-                        session_id,
-                        "assistant",
-                        &payload,
-                    )
-                    .await;
-                }
                 emit_loop_stopped(
                     emitter,
                     session_id,
@@ -1159,6 +1157,8 @@ async fn run_agent_loop_inner<S: SessionStore, E: EventEmitter>(
                 // Reactive context-length recovery: compact once and retry when autoCompact is on.
                 if err.category == ErrorCategory::ContextLength
                     && auto_compact
+                    && acc.content.is_empty()
+                    && acc.thinking.is_empty()
                     && !retried_context_overflow
                 {
                     retried_context_overflow = true;
@@ -3168,7 +3168,7 @@ mod execution_authorization_tests {
             2,
             AccTool { id: "toolu_1".into(), name: "read_terminal".into(), arguments: "{}".into() },
         );
-        acc.finalize_tool_calls();
+        acc.finish_stream(false).unwrap();
         assert_eq!(acc.tool_calls.len(), 1);
         assert_eq!(acc.tool_calls[0].id, "toolu_1");
         assert_eq!(acc.tool_calls[0].name, "read_terminal");
@@ -3210,5 +3210,104 @@ mod execution_authorization_tests {
         let res = runtime.block_on(execute_with_retry(&tool, &store, &context, &cancel_rx));
         assert!(res.is_err());
         assert_eq!(host.calls.load(Ordering::SeqCst), 1, "Elevated tool must execute at most once");
+    }
+}
+
+#[cfg(test)]
+mod responses_stream_tests {
+    use super::*;
+
+    struct Sink;
+    impl EventEmitter for Sink {
+        fn emit(&self, _: &str, _: Value) {}
+    }
+
+    async fn replay(events: &[Value]) -> Result<StreamAccumulator, String> {
+        use std::io::{Read, Write};
+
+        let data: String = events.iter().map(|event| format!("data: {event}\n\n")).collect();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut [0; 4096]).unwrap();
+            let size = data.len();
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {size}\r\n\r\n{data}").unwrap();
+        });
+        let mut acc = StreamAccumulator::default();
+        stream_chat(
+            &reqwest::Client::builder().no_proxy().build().unwrap(),
+            &url,
+            Default::default(),
+            json!({}),
+            "s",
+            &Sink,
+            &OpenAIResponsesFormatter::new(),
+            &[],
+            false,
+            10,
+            &mut acc,
+        )
+        .await
+        .map_err(|e| e.message)?;
+        Ok(acc)
+    }
+
+    fn added(arguments: &str) -> Value {
+        json!({
+            "type": "response.output_item.added",
+            "output_index": 1,
+            "item": {"type":"function_call","call_id":"a","name":"lookup","arguments":arguments}
+        })
+    }
+
+    #[tokio::test]
+    async fn reasoning_before_call_preserves_only_the_call() {
+        let result = replay(&[
+            json!({"type":"response.output_item.added","output_index":0,"item":{"type":"reasoning"}}),
+            added(""),
+            json!({"type":"response.function_call_arguments.delta","output_index":1,"delta":"{}"}),
+            json!({"type":"response.completed"}),
+        ]).await.unwrap();
+        assert_eq!(result.tool_calls.len(), 1);
+        assert_eq!(result.tool_calls[0].name, "lookup");
+    }
+
+    #[tokio::test]
+    async fn provider_failure_is_propagated() {
+        let error =
+            replay(&[json!({"type":"response.failed","response":{"error":{"message":"failed"}}})])
+                .await
+                .err()
+                .unwrap();
+        assert!(error.contains("failed"));
+    }
+
+    #[tokio::test]
+    async fn eof_before_completion_rejects_even_valid_arguments() {
+        assert!(replay(&[added("{}")]).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn completion_cannot_authorize_missing_or_malformed_arguments() {
+        for arguments in ["", "{", "null", "[]"] {
+            assert!(replay(&[added(arguments), json!({"type":"response.completed"})])
+                .await
+                .is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn incomplete_response_preserves_text_without_dispatching_a_call() {
+        let result = replay(&[
+            json!({"type":"response.output_text.delta","delta":"Partial"}),
+            added("{}"),
+            json!({"type":"response.incomplete"}),
+        ])
+        .await
+        .unwrap();
+        assert!(result.tool_calls.is_empty());
+        assert_eq!(result.content, "Partial");
+        assert_eq!(result.finish_reason, "length");
     }
 }

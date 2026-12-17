@@ -31,20 +31,19 @@ fn get_proxy(http_proxy: Option<String>) -> Option<String> {
 /// Scrub embedded `user:pass@` credentials from proxy URLs inside error/log strings.
 pub fn sanitize_url_credentials(text: &str) -> String {
     let mut out = text.to_string();
-    for scheme in ["http://", "https://", "socks4://", "socks4a://", "socks5://", "socks5h://"] {
-        let mut search_start = 0usize;
-        while let Some(rel) = out[search_start..].find(scheme) {
-            let start = search_start + rel + scheme.len();
-            let rest = &out[start..];
-            let end_of_authority =
-                rest.find(['/', ' ', '\'', '"', ')', ']', '\n', '\r']).unwrap_or(rest.len());
-            let authority = &rest[..end_of_authority];
-            if let Some(at_pos) = authority.rfind('@') {
-                out.replace_range(start..start + at_pos, "[REDACTED]");
-                search_start = start + "[REDACTED]".len() + 1;
-            } else {
-                search_start = start + end_of_authority;
-            }
+    let scheme = "://";
+    let mut search_start = 0usize;
+    while let Some(rel) = out[search_start..].find(scheme) {
+        let start = search_start + rel + scheme.len();
+        let rest = &out[start..];
+        let end_of_authority =
+            rest.find(['/', ' ', '\'', '"', ')', ']', '\n', '\r']).unwrap_or(rest.len());
+        let authority = &rest[..end_of_authority];
+        if let Some(at_pos) = authority.rfind('@') {
+            out.replace_range(start..start + at_pos, "[REDACTED]");
+            search_start = start + "[REDACTED]".len() + 1;
+        } else {
+            search_start = start + end_of_authority;
         }
     }
     out
@@ -55,7 +54,7 @@ pub fn sanitize_url_credentials(text: &str) -> String {
 pub fn sanitize_secret_text(text: &str, secrets: &[&str]) -> String {
     let mut cleaned = sanitize_url_credentials(text);
     for secret in secrets {
-        if secret.len() >= 4 {
+        if !secret.is_empty() {
             cleaned = cleaned.replace(secret, "[REDACTED]");
         }
     }
@@ -121,35 +120,6 @@ pub fn create_http_client(
     )
 }
 
-pub(crate) fn create_provider_http_client(settings: &Value) -> reqwest::Client {
-    create_provider_http_client_with_timeout(settings, None)
-}
-
-pub(crate) fn create_provider_http_client_with_timeout(
-    settings: &Value,
-    request_timeout: Option<Duration>,
-) -> reqwest::Client {
-    try_create_provider_http_client_with_timeout(settings, request_timeout).unwrap_or_else(|_| {
-        let proxy_mode = settings.get("proxyMode").and_then(Value::as_str).unwrap_or("system");
-        let proxy_url = settings.get("httpProxy").and_then(Value::as_str).map(str::to_owned);
-        let skip_tls_verify =
-            settings.get("skipTlsVerify").and_then(Value::as_bool).unwrap_or(false);
-        let follow_redirects =
-            settings.get("followProviderRedirects").and_then(Value::as_bool).unwrap_or(true);
-        let redirect_mode =
-            if follow_redirects { RedirectMode::SameOrigin } else { RedirectMode::None };
-        build_http_client(
-            proxy_mode,
-            proxy_url,
-            None,
-            None,
-            Some(!skip_tls_verify),
-            request_timeout,
-            redirect_mode,
-        )
-    })
-}
-
 pub(crate) fn try_create_provider_http_client(settings: &Value) -> Result<reqwest::Client, String> {
     try_create_provider_http_client_with_timeout(settings, None)
 }
@@ -164,6 +134,9 @@ pub(crate) fn try_create_provider_http_client_with_timeout(
     request_timeout: Option<Duration>,
 ) -> Result<reqwest::Client, String> {
     let proxy_mode = settings.get("proxyMode").and_then(Value::as_str).unwrap_or("system");
+    if !matches!(proxy_mode, "system" | "manual" | "none") {
+        return Err("Invalid proxy mode".into());
+    }
     let proxy_url = settings
         .get("httpProxy")
         .and_then(Value::as_str)
@@ -203,18 +176,9 @@ fn build_manual_proxy(
     proxy_username: Option<&str>,
     proxy_password: Option<&str>,
 ) -> Result<reqwest::Proxy, String> {
-    let parsed = reqwest::Url::parse(raw_url).map_err(|_| {
-        format!(
-            "Invalid proxy URL '{}': expected http://, https://, socks4://, socks4a://, socks5://, or socks5h://",
-            sanitize_url_credentials(raw_url)
-        )
-    })?;
-
+    let parsed = reqwest::Url::parse(raw_url).map_err(|_| "Invalid proxy URL".to_string())?;
     if !SUPPORTED_PROXY_SCHEMES.contains(&parsed.scheme()) || !parsed.has_host() {
-        return Err(format!(
-            "Unsupported proxy URL '{}': expected http://, https://, socks4://, socks4a://, socks5://, or socks5h://",
-            sanitize_url_credentials(raw_url)
-        ));
+        return Err("Unsupported proxy URL. Use HTTP, HTTPS, SOCKS4 or SOCKS5.".into());
     }
 
     let mut clean_url = parsed.clone();
@@ -224,13 +188,8 @@ fn build_manual_proxy(
     let _ = clean_url.set_username("");
     let _ = clean_url.set_password(None);
 
-    let mut proxy = reqwest::Proxy::all(clean_url.as_str()).map_err(|e| {
-        format!(
-            "Failed to configure proxy '{}': {}",
-            sanitize_url_credentials(raw_url),
-            sanitize_url_credentials(&e.to_string())
-        )
-    })?;
+    let mut proxy = reqwest::Proxy::all(clean_url.as_str())
+        .map_err(|_| "Failed to configure manual proxy".to_string())?;
 
     let effective_user = proxy_username.map(str::to_string).or(embedded_user);
     let effective_pass = proxy_password.map(str::to_string).or(embedded_pass);
@@ -393,9 +352,10 @@ mod tests {
             )
             .unwrap();
         });
-        let client = create_provider_http_client(&serde_json::json!({
+        let client = try_create_provider_http_client(&serde_json::json!({
             "proxyMode": "none", "followProviderRedirects": false
-        }));
+        }))
+        .unwrap();
         let response = tokio::time::timeout(
             Duration::from_secs(2),
             client.post(format!("http://{address}/provider")).send(),
@@ -439,9 +399,10 @@ mod tests {
             write!(second, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
                 .unwrap();
         });
-        let client = create_provider_http_client(&serde_json::json!({
+        let client = try_create_provider_http_client(&serde_json::json!({
             "proxyMode": "none"
-        }));
+        }))
+        .unwrap();
         let response = tokio::time::timeout(
             Duration::from_secs(2),
             client.post(format!("http://{address}/old")).send(),
@@ -473,9 +434,10 @@ mod tests {
             )
             .unwrap();
         });
-        let client = create_provider_http_client(&serde_json::json!({
+        let client = try_create_provider_http_client(&serde_json::json!({
             "proxyMode": "none"
-        }));
+        }))
+        .unwrap();
         let response = tokio::time::timeout(
             Duration::from_secs(2),
             client

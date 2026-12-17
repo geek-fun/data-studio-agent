@@ -182,18 +182,19 @@ pub fn collect_sensitive_values(settings: &Value) -> Vec<String> {
     let mut secrets = Vec::new();
     for key in ["apiKey", "proxyPassword"] {
         if let Some(val) = settings.get(key).and_then(Value::as_str) {
-            if val.len() >= 4 {
+            if !val.is_empty() {
                 secrets.push(val.to_string());
             }
         }
     }
     if let Some(obj) = settings.get("customHeaders").and_then(Value::as_object) {
         for value in obj.values().filter_map(Value::as_str) {
-            if value.len() >= 4 {
+            if !value.is_empty() {
                 secrets.push(value.to_string());
             }
         }
     }
+    secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
     secrets
 }
 

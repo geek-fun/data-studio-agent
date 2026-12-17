@@ -134,10 +134,7 @@ impl ChatFormatter for OpenAIChatFormatter {
                 }
             }
             if stream && options.include_usage {
-                let prov = options.provider.to_ascii_lowercase();
-                if !matches!(prov.as_str(), "ollama" | "lm_studio" | "lm-studio") {
-                    obj.insert("stream_options".to_string(), json!({ "include_usage": true }));
-                }
+                obj.insert("stream_options".to_string(), json!({ "include_usage": true }));
             }
             if options.enable_prompt_cache {
                 if let Some(ref key) = options.prompt_cache_key {

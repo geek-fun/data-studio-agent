@@ -78,14 +78,18 @@ impl ChatRequestOptions {
         let supports_reasoning_override =
             settings.get("supportsReasoning").and_then(Value::as_bool);
         let enable_prompt_cache =
-            settings.get("enablePromptCache").and_then(Value::as_bool).unwrap_or(true);
+            settings.get("enablePromptCache").and_then(Value::as_bool).unwrap_or(false);
         let prompt_cache_key = settings
             .get("promptCacheKey")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
-        let include_usage = settings.get("includeUsage").and_then(Value::as_bool).unwrap_or(true);
+        let include_usage =
+            settings.get("includeUsage").and_then(Value::as_bool).unwrap_or_else(|| {
+                settings["apiCompatibility"] != "local"
+                    && matches!(provider.to_ascii_lowercase().as_str(), "openai" | "open_ai")
+            });
         Self {
             provider,
             max_output_tokens,

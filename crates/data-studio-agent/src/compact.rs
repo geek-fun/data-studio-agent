@@ -652,7 +652,15 @@ async fn run_compact_inner<S: SessionStore, E: EventEmitter>(
     let summary = summarize_with_llm(to_summarize, settings).await?;
     drop(_phase_guard);
 
-    let compacted_through_id = to_summarize.last().map(|m| m.id.as_str());
+    // Boundaries sort first in the projection but were appended after the retained turns.
+    // Never use that physical row as the cursor when re-summarizing just the boundary.
+    let compacted_through_id = to_summarize.last().and_then(|m| {
+        if is_compact_boundary_entry(&m.role, &m.content) {
+            boundary_compacted_through_id(&m.content).or_else(|| Some(m.id.clone()))
+        } else {
+            Some(m.id.clone())
+        }
+    });
     let summary_tokens = estimate_stored_message("system", &summary, &spec);
     let kept_tokens = count_projected_tokens(&messages[split..], system_prompt, tools, &spec);
     let post_tokens = summary_tokens + kept_tokens;
@@ -661,7 +669,7 @@ async fn run_compact_inner<S: SessionStore, E: EventEmitter>(
         pre_tokens,
         post_tokens,
         trigger,
-        compacted_through_id,
+        compacted_through_id.as_deref(),
     );
     let ids_to_remove: Vec<String> = to_summarize.iter().map(|m| m.id.clone()).collect();
     let removed_count = ids_to_remove.len();

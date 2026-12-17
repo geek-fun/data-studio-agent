@@ -124,7 +124,10 @@ pub fn migrate(db: &AgentDb) -> Result<(), String> {
             .map_err(|e| format!("Failed to set user_version: {e}"))?;
     }
 
-    if current_version < 2 {
+    // Desktop hosts already used version 2 for pinning and archiving.
+    // Earlier shared v2 builds also need the desktop indexes.
+    if current_version < 3 {
+        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
         let existing_cols = table_columns(&conn, "agent_sessions")?;
         let additive = [
             ("scope_id", "ALTER TABLE agent_sessions ADD COLUMN scope_id TEXT"),
@@ -144,6 +147,10 @@ pub fn migrate(db: &AgentDb) -> Result<(), String> {
 
         conn.execute_batch(
             r#"
+            CREATE INDEX IF NOT EXISTS idx_agent_sessions_pinned
+                ON agent_sessions(pinned_at) WHERE pinned_at IS NOT NULL;
+            CREATE INDEX IF NOT EXISTS idx_agent_sessions_archived
+                ON agent_sessions(archived_at) WHERE archived_at IS NOT NULL;
             CREATE INDEX IF NOT EXISTS idx_agent_sessions_scope
                 ON agent_sessions(scope_id, updated_at DESC);
 
@@ -168,10 +175,11 @@ pub fn migrate(db: &AgentDb) -> Result<(), String> {
             CREATE INDEX IF NOT EXISTS idx_agent_audit_log_target
                 ON agent_audit_log(target_id, timestamp_ms DESC);
 
-            PRAGMA user_version = 2;
+            PRAGMA user_version = 3;
             "#,
         )
-        .map_err(|e| format!("Failed to apply version-2 migration: {e}"))?;
+        .map_err(|e| format!("Failed to apply version-3 migration: {e}"))?;
+        tx.commit().map_err(|e| e.to_string())?;
     }
 
     Ok(())
