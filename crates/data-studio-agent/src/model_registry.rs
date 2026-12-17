@@ -136,15 +136,7 @@ pub fn resolve_spec(provider: &str, model_id: &str) -> ModelSpec {
         };
     }
 
-    if provider_lower == "ollama" || provider_lower == "lm_studio" || provider_lower == "lm-studio"
-    {
-        return ModelSpec {
-            model_id: model_id.to_string(),
-            context_window: DEFAULT_OLLAMA_WINDOW,
-            output_reserve: 2_048,
-            tokenizer: TokenizerFamily::Generic,
-        };
-    }
+    let is_local_provider = matches!(provider_lower.as_str(), "ollama" | "lm_studio" | "lm-studio");
 
     for (id, ctx, reserve, tk) in OPENAI_MODELS {
         if matches_prefix(&lower, id) {
@@ -168,6 +160,15 @@ pub fn resolve_spec(provider: &str, model_id: &str) -> ModelSpec {
         }
     }
 
+    if is_local_provider {
+        return ModelSpec {
+            model_id: model_id.to_string(),
+            context_window: DEFAULT_OLLAMA_WINDOW,
+            output_reserve: 2_048,
+            tokenizer: TokenizerFamily::Generic,
+        };
+    }
+
     ModelSpec {
         model_id: model_id.to_string(),
         context_window: DEFAULT_GENERIC_WINDOW,
@@ -178,11 +179,37 @@ pub fn resolve_spec(provider: &str, model_id: &str) -> ModelSpec {
 
 pub fn apply_overrides(spec: ModelSpec, context_window_override: Option<usize>) -> ModelSpec {
     match context_window_override {
-        Some(w) if w >= 1_024 => ModelSpec { context_window: w, ..spec },
+        Some(w) if w >= 1_024 => {
+            // Clamp output_reserve so usable_window never collapses to 0.
+            let max_reserve = (w / 2).min(w.saturating_sub(512));
+            let output_reserve = spec.output_reserve.min(max_reserve);
+            ModelSpec { context_window: w, output_reserve, ..spec }
+        },
         _ => spec,
     }
 }
 
 pub fn usable_window(spec: &ModelSpec) -> usize {
     spec.context_window.saturating_sub(spec.output_reserve)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_provider_uses_known_model_window_before_8k_fallback() {
+        let known = resolve_spec("ollama", "qwen3:32b");
+        assert!(known.context_window >= 32_000, "got {}", known.context_window);
+        let unknown = resolve_spec("ollama", "my-tiny-custom-model");
+        assert_eq!(unknown.context_window, DEFAULT_OLLAMA_WINDOW);
+    }
+
+    #[test]
+    fn small_context_override_clamps_output_reserve() {
+        let base = resolve_spec("openai", "gpt-5.4");
+        let overridden = apply_overrides(base, Some(4_096));
+        assert_eq!(overridden.context_window, 4_096);
+        assert!(usable_window(&overridden) >= 2_048);
+    }
 }

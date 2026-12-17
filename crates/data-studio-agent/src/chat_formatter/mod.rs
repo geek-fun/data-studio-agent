@@ -40,12 +40,25 @@ pub struct LlmToolCall {
     pub arguments: String,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenUsage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cached_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_tokens: Option<u64>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ChatRequestOptions {
     pub provider: String,
     pub max_output_tokens: Option<u32>,
     pub reasoning_effort: ReasoningEffort,
     pub supports_reasoning_override: Option<bool>,
+    pub enable_prompt_cache: bool,
+    pub prompt_cache_key: Option<String>,
+    pub include_usage: bool,
 }
 
 impl ChatRequestOptions {
@@ -64,7 +77,28 @@ impl ChatRequestOptions {
             .unwrap_or_default();
         let supports_reasoning_override =
             settings.get("supportsReasoning").and_then(Value::as_bool);
-        Self { provider, max_output_tokens, reasoning_effort, supports_reasoning_override }
+        let enable_prompt_cache =
+            settings.get("enablePromptCache").and_then(Value::as_bool).unwrap_or(false);
+        let prompt_cache_key = settings
+            .get("promptCacheKey")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let include_usage =
+            settings.get("includeUsage").and_then(Value::as_bool).unwrap_or_else(|| {
+                settings["apiCompatibility"] != "local"
+                    && matches!(provider.to_ascii_lowercase().as_str(), "openai" | "open_ai")
+            });
+        Self {
+            provider,
+            max_output_tokens,
+            reasoning_effort,
+            supports_reasoning_override,
+            enable_prompt_cache,
+            prompt_cache_key,
+            include_usage,
+        }
     }
 }
 
@@ -77,8 +111,10 @@ pub struct StreamDelta {
     pub thinking_signature_delta: String,
     pub thinking_block_started: bool,
     pub redacted_thinking_data: Option<String>,
+    pub encrypted_reasoning_data: Option<String>,
     pub tool_call_deltas: Vec<StreamToolCallDelta>,
     pub finish_reason: Option<String>,
+    pub usage: Option<TokenUsage>,
 }
 
 #[derive(Default, Debug)]

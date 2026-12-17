@@ -2,7 +2,9 @@ use serde_json::{json, Value};
 
 use crate::reasoning::{apply_openai_reasoning, uses_max_completion_tokens};
 
-use super::{ChatFormatter, ChatRequestOptions, LlmMessage, StreamDelta, StreamToolCallDelta};
+use super::{
+    ChatFormatter, ChatRequestOptions, LlmMessage, StreamDelta, StreamToolCallDelta, TokenUsage,
+};
 
 pub struct OpenAIChatFormatter {
     /// Whether to echo back `reasoning_content` from the prior assistant
@@ -47,12 +49,15 @@ impl ChatFormatter for OpenAIChatFormatter {
         stream: bool,
     ) -> Value {
         let mut result_messages: Vec<Value> = Vec::new();
-        if let Some(sys) = system_prompt {
-            if !sys.is_empty() {
-                result_messages.push(json!({"role": "system", "content": sys}));
-            }
+        let top_sys = system_prompt.filter(|s| !s.is_empty());
+        if let Some(sys) = top_sys {
+            result_messages.push(json!({"role": "system", "content": sys}));
         }
-        for msg in messages {
+        for (idx, msg) in messages.iter().enumerate() {
+            // Defense-in-depth: avoid duplicating an identical leading system prompt.
+            if idx == 0 && msg.role == "system" && top_sys == Some(msg.text_content.as_str()) {
+                continue;
+            }
             match msg.role.as_str() {
                 "user" | "system" => {
                     result_messages.push(json!({"role": msg.role, "content": msg.text_content}));
@@ -128,6 +133,17 @@ impl ChatFormatter for OpenAIChatFormatter {
                     obj.insert(key.to_string(), json!(tokens));
                 }
             }
+            if stream && options.include_usage {
+                obj.insert("stream_options".to_string(), json!({ "include_usage": true }));
+            }
+            if options.enable_prompt_cache {
+                if let Some(ref key) = options.prompt_cache_key {
+                    let prov = options.provider.to_ascii_lowercase();
+                    if matches!(prov.as_str(), "openai" | "open_ai") {
+                        obj.insert("prompt_cache_key".to_string(), Value::String(key.clone()));
+                    }
+                }
+            }
             apply_openai_reasoning(
                 obj,
                 &options.provider,
@@ -154,8 +170,33 @@ impl ChatFormatter for OpenAIChatFormatter {
                 err.get("message").and_then(|m| m.as_str()).unwrap_or("Unknown OpenAI API error");
             return Err(format!("OpenAI API error: {}", msg));
         }
-        let choice =
-            v.get("choices").and_then(|c| c.get(0)).ok_or_else(|| "no choices".to_string())?;
+        let usage = v.get("usage").and_then(|u| {
+            let input_tokens = u
+                .get("prompt_tokens")
+                .or_else(|| u.get("input_tokens"))
+                .and_then(|n| n.as_u64())?;
+            let output_tokens = u
+                .get("completion_tokens")
+                .or_else(|| u.get("output_tokens"))
+                .and_then(|n| n.as_u64())
+                .unwrap_or(0);
+            let cached_tokens = u
+                .get("prompt_tokens_details")
+                .and_then(|d| d.get("cached_tokens"))
+                .and_then(|n| n.as_u64())
+                .or_else(|| u.get("prompt_cache_hit_tokens").and_then(|n| n.as_u64()));
+            let reasoning_tokens = u
+                .get("completion_tokens_details")
+                .and_then(|d| d.get("reasoning_tokens"))
+                .and_then(|n| n.as_u64());
+            Some(TokenUsage { input_tokens, output_tokens, cached_tokens, reasoning_tokens })
+        });
+        let Some(choice) = v.get("choices").and_then(|c| c.get(0)) else {
+            if usage.is_some() {
+                return Ok(StreamDelta { usage, ..StreamDelta::default() });
+            }
+            return Err("no choices".to_string());
+        };
         let delta = choice.get("delta").ok_or_else(|| "no delta".to_string())?;
         let content = delta.get("content").and_then(|c| c.as_str()).unwrap_or("").to_string();
         let thinking = delta
@@ -197,6 +238,7 @@ impl ChatFormatter for OpenAIChatFormatter {
             thinking_delta: thinking,
             tool_call_deltas,
             finish_reason,
+            usage,
             ..StreamDelta::default()
         })
     }
@@ -312,6 +354,7 @@ mod tests {
             max_output_tokens: Some(4096),
             reasoning_effort: ReasoningEffort::Max,
             supports_reasoning_override: None,
+            ..ChatRequestOptions::default()
         };
         let body = f.build_request_with_options("gpt-5.4", None, &msgs, None, true, &opts);
         assert_eq!(body["max_completion_tokens"], 4096);
@@ -370,5 +413,41 @@ mod tests {
         let f = make_fmt();
         let result = f.parse_chunk("not json");
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_deduplicates_matching_leading_system_prompt() {
+        let f = make_fmt();
+        let msgs = vec![
+            LlmMessage {
+                role: "system".into(),
+                text_content: "Same prompt".into(),
+                tool_calls: None,
+                tool_call_id: None,
+                thinking: None,
+                thinking_blocks: None,
+            },
+            user_msg("Hi"),
+        ];
+        let body = f.build_request("gpt-4o", Some("Same prompt"), &msgs, None, true);
+        let system_count =
+            body["messages"].as_array().unwrap().iter().filter(|m| m["role"] == "system").count();
+        assert_eq!(system_count, 1);
+    }
+
+    #[test]
+    fn test_parse_chunk_usage_only_and_stream_error() {
+        let f = make_fmt();
+        let usage_chunk = r#"{"choices":[],"usage":{"prompt_tokens":120,"completion_tokens":45,"prompt_tokens_details":{"cached_tokens":64}}}"#;
+        let delta = f.parse_chunk(usage_chunk).unwrap();
+        let usage = delta.usage.expect("usage should parse when choices is empty");
+        assert_eq!(usage.input_tokens, 120);
+        assert_eq!(usage.output_tokens, 45);
+        assert_eq!(usage.cached_tokens, Some(64));
+
+        let err_chunk = r#"{"error":{"message":"rate limit exceeded"}}"#;
+        let err = f.parse_chunk(err_chunk).unwrap_err();
+        assert!(err.contains("OpenAI API error"));
+        assert!(err.contains("rate limit exceeded"));
     }
 }

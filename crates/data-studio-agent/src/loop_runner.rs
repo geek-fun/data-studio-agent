@@ -18,23 +18,30 @@ use futures::{
     StreamExt,
 };
 use serde_json::{json, Value};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 
 use crate::{
+    capabilities::types::RiskLevel,
     chat_formatter::{
         AnthropicChatFormatter, ChatFormatter, ChatRequestOptions, LlmMessage, LlmToolCall,
-        OpenAIChatFormatter, OpenAIResponsesFormatter, ThinkingBlock,
+        OpenAIChatFormatter, OpenAIResponsesFormatter, ThinkingBlock, TokenUsage,
     },
-    common::http_client::{sanitize_secret_text, try_create_provider_http_client},
-    common::sse::{drain_event_blocks, flush_trailing_block},
+    common::{
+        format::truncate_tool_output,
+        http_client::{sanitize_secret_text, try_create_provider_http_client},
+        sse::{drain_event_blocks, flush_trailing_block},
+    },
     compact::{
-        count_projected_tokens, evaluate, filter_to_post_boundary, resolve_model_spec_for_session,
+        count_projected_tokens, evaluate_with_overhead, filter_to_post_boundary,
+        filter_tuples_to_post_boundary, parse_retry_after_ms, resolve_model_spec_for_session,
         run_compact_manual,
     },
     conversation::prepare_for_llm,
+    harness::{classify_error_message, classify_http_error, classify_transport, ErrorCategory},
     loop_runner_support::new_id,
     provider_adapter::{build_headers, collect_sensitive_values, get_base_url, resolve_api_style},
-    token_counter::count_chat_messages,
+    reasoning::should_replay_reasoning_content,
+    token_counter::{count_chat_messages, count_tools_tokens},
     tool_executor::{ToolCallPreparation, ToolEnvelope, ToolExecutionError, ToolExecutor},
     tools::get_tool_required_params,
     traits::{CancelMap, ConfirmMap, EventEmitter, SessionStore, StoredMessage},
@@ -47,6 +54,7 @@ use crate::{
 const DEFAULT_MAX_ITERATIONS: usize = 200;
 const DEFAULT_WALL_CLOCK_BUDGET_SECS: u64 = 30 * 60;
 const DEFAULT_TOKEN_BUDGET: usize = 20_000_000;
+const DEFAULT_STREAM_IDLE_TIMEOUT_SECS: u64 = 60;
 const CONFIRM_TIMEOUT_SECS: u64 = 300;
 const RETRY_DELAYS_MS: &[u64] = &[1_000, 3_000, 8_000];
 const TOOL_EXECUTION_TIMEOUT_SECS: u64 = 30;
@@ -186,7 +194,7 @@ pub fn build_llm_messages(
     let mut pending_tool_call_ids: HashSet<String> = HashSet::new();
 
     for (_id, role, content) in messages {
-        if role == "assistant" && content.starts_with("LLM HTTP ") {
+        if role == "assistant" && is_persisted_transport_error(content) {
             continue;
         }
         if role == "tool" {
@@ -359,13 +367,94 @@ pub fn project_messages(messages: &[StoredMessage], system_prompt: Option<&str>)
 // Streaming
 // ---------------------------------------------------------------------------
 
+fn is_persisted_transport_error(content: &str) -> bool {
+    content.starts_with("LLM HTTP ")
+        || content.starts_with("LLM request error:")
+        || content.starts_with("Stream chunk error:")
+        || content.starts_with("OpenAI API error:")
+        || content.starts_with("Anthropic API error:")
+        || content.starts_with("OpenAI Responses error:")
+}
+
+fn is_api_stream_error(err: &str) -> bool {
+    err.starts_with("OpenAI API error:")
+        || err.starts_with("Anthropic API error:")
+        || err.starts_with("OpenAI Responses error:")
+}
+
+#[derive(Debug, Clone)]
+struct StreamError {
+    message: String,
+    category: ErrorCategory,
+    is_fatal_http: bool,
+}
+
 #[derive(Default)]
 struct StreamAccumulator {
     content: String,
     thinking: String,
     thinking_blocks: Vec<ThinkingBlock>,
+    tool_calls_by_index: BTreeMap<usize, AccTool>,
     tool_calls: Vec<AccTool>,
     finish_reason: String,
+    usage: Option<TokenUsage>,
+}
+
+impl StreamAccumulator {
+    fn apply_usage(&mut self, incoming: TokenUsage) {
+        match &mut self.usage {
+            Some(existing) => {
+                if incoming.input_tokens > 0 {
+                    existing.input_tokens = incoming.input_tokens;
+                }
+                if incoming.output_tokens > 0 {
+                    existing.output_tokens = incoming.output_tokens;
+                }
+                if incoming.cached_tokens.is_some() {
+                    existing.cached_tokens = incoming.cached_tokens;
+                }
+                if incoming.reasoning_tokens.is_some() {
+                    existing.reasoning_tokens = incoming.reasoning_tokens;
+                }
+            },
+            None => self.usage = Some(incoming),
+        }
+    }
+
+    fn finish_stream(&mut self, responses: bool) -> Result<(), StreamError> {
+        let failure = |message: &str| StreamError {
+            message: message.to_owned(),
+            category: ErrorCategory::Server,
+            is_fatal_http: false,
+        };
+        if responses && self.finish_reason.is_empty() {
+            return Err(failure("Responses stream ended before completion"));
+        }
+        if matches!(
+            self.finish_reason.as_str(),
+            "length" | "max_tokens" | "max_output_tokens" | "content_filter"
+        ) {
+            // Preserve partial text and usage for the UI. Never dispatch a truncated call.
+            self.tool_calls_by_index.clear();
+        }
+        if responses
+            && self.tool_calls_by_index.values().any(|call| {
+                call.id.is_empty()
+                    || call.name.is_empty()
+                    || !serde_json::from_str::<Value>(&call.arguments)
+                        .is_ok_and(|args| args.is_object())
+            })
+        {
+            return Err(failure("Incomplete Responses function call"));
+        }
+        self.tool_calls = self
+            .tool_calls_by_index
+            .values()
+            .filter(|t| !t.name.is_empty() || !t.id.is_empty())
+            .cloned()
+            .collect();
+        Ok(())
+    }
 }
 
 #[derive(Default, Clone)]
@@ -375,6 +464,7 @@ struct AccTool {
     arguments: String,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn stream_chat<E: EventEmitter>(
     http_client: &reqwest::Client,
     base_url: &str,
@@ -384,48 +474,71 @@ async fn stream_chat<E: EventEmitter>(
     emitter: &E,
     formatter: &dyn ChatFormatter,
     secrets: &[String],
-) -> Result<StreamAccumulator, String> {
+    manual_proxy: bool,
+    idle_timeout_secs: u64,
+    acc: &mut StreamAccumulator,
+) -> Result<(), StreamError> {
     let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
     let url = format!("{}{}", base_url.trim_end_matches('/'), formatter.chat_path());
-    let mut last_err = String::from("Stream failed");
+    let responses = formatter.chat_path() == "/responses";
+    let mut last_err = StreamError {
+        message: String::from("Stream failed"),
+        category: ErrorCategory::Network,
+        is_fatal_http: false,
+    };
+    let max_attempts = RETRY_DELAYS_MS.len();
 
-    for (attempt, &delay) in RETRY_DELAYS_MS.iter().enumerate() {
+    for (attempt, &backoff_ms) in RETRY_DELAYS_MS.iter().enumerate() {
         let resp = http_client.post(&url).headers(headers.clone()).json(&body).send().await;
         let resp = match resp {
             Ok(r) => r,
             Err(e) => {
-                last_err = sanitize_secret_text(&format!("LLM request error: {}", e), &secret_refs);
-                if attempt >= RETRY_DELAYS_MS.len() {
+                let category = classify_transport(&e, manual_proxy);
+                let message =
+                    sanitize_secret_text(&format!("LLM request error: {}", e), &secret_refs);
+                let retryable = matches!(category, ErrorCategory::Network | ErrorCategory::Timeout);
+                last_err = StreamError { message, category, is_fatal_http: false };
+                if !retryable || attempt + 1 >= max_attempts {
                     return Err(last_err);
                 }
-                jittered_sleep_ms(delay).await;
+                jittered_sleep_ms(backoff_ms).await;
                 continue;
             },
         };
 
         if !resp.status().is_success() {
             let status = resp.status();
+            let retry_after = parse_retry_after_ms(resp.headers());
             let text = resp.text().await.unwrap_or_default();
             let err_type = classify_error(&text).unwrap_or_default();
+            let category = classify_http_error(status, &text);
             let retryable = !is_fatal(&err_type)
-                && (status.as_u16() == 429 || status.as_u16() == 503 || is_retryable(&err_type));
-            last_err =
+                && !matches!(
+                    category,
+                    ErrorCategory::Auth | ErrorCategory::NotFound | ErrorCategory::ContextLength
+                )
+                && (matches!(status.as_u16(), 429 | 500 | 502 | 503 | 504)
+                    || is_retryable(&err_type));
+            let message =
                 sanitize_secret_text(&format!("LLM HTTP {}: {}", status, text), &secret_refs);
-            if !retryable || attempt >= RETRY_DELAYS_MS.len() {
+            let is_fatal_http =
+                is_fatal(&err_type) || (status.is_client_error() && status.as_u16() != 429);
+            last_err = StreamError { message, category, is_fatal_http };
+            if !retryable || attempt + 1 >= max_attempts {
                 return Err(last_err);
             }
-            jittered_sleep_ms(delay).await;
+            jittered_sleep_ms(retry_after.unwrap_or(backoff_ms)).await;
             continue;
         }
 
-        let mut acc = StreamAccumulator::default();
         let mut buf: Vec<u8> = Vec::new();
         let mut stream = resp.bytes_stream();
-        let responses = formatter.chat_path() == "/responses";
-        let mut stream_error = None;
-        // Responses output indices also count reasoning and text items.
-        let mut calls = BTreeMap::<usize, AccTool>::new();
-        let mut apply_block = |event_block: &str| {
+        let mut stream_api_error: Option<String> = None;
+
+        let apply_block = |event_block: &str,
+                           acc: &mut StreamAccumulator,
+                           stream_api_error: &mut Option<String>|
+         -> bool {
             for line in event_block.lines() {
                 let line = line.trim();
                 if !line.starts_with("data:") {
@@ -437,12 +550,8 @@ async fn stream_chat<E: EventEmitter>(
                 }
                 let delta = match formatter.parse_chunk(data) {
                     Ok(d) => d,
-                    Err(e)
-                        if responses
-                            || e.starts_with("Anthropic API error:")
-                            || e.starts_with("OpenAI API error:") =>
-                    {
-                        stream_error = Some(sanitize_secret_text(&e, &secret_refs));
+                    Err(e) if responses || is_api_stream_error(&e) => {
+                        *stream_api_error = Some(sanitize_secret_text(&e, &secret_refs));
                         return false;
                     },
                     Err(_) => continue,
@@ -461,6 +570,14 @@ async fn stream_chat<E: EventEmitter>(
                         thinking: None,
                         signature: None,
                         data: Some(redacted),
+                    });
+                }
+                if let Some(encrypted) = delta.encrypted_reasoning_data {
+                    acc.thinking_blocks.push(ThinkingBlock {
+                        block_type: "reasoning_encrypted".into(),
+                        thinking: None,
+                        signature: None,
+                        data: Some(encrypted),
                     });
                 }
                 if !delta.content_delta.is_empty() {
@@ -500,7 +617,7 @@ async fn stream_chat<E: EventEmitter>(
                     }
                 }
                 for tcd in &delta.tool_call_deltas {
-                    let entry = calls.entry(tcd.index).or_default();
+                    let entry = acc.tool_calls_by_index.entry(tcd.index).or_default();
                     if !tcd.id.is_empty() {
                         entry.id = tcd.id.clone();
                     }
@@ -511,9 +628,12 @@ async fn stream_chat<E: EventEmitter>(
                         entry.arguments.push_str(&tcd.arguments_delta);
                     }
                 }
+                if let Some(usage) = delta.usage {
+                    acc.apply_usage(usage);
+                }
                 if let Some(ref reason) = delta.finish_reason {
                     if acc.finish_reason.is_empty() {
-                        acc.finish_reason.clone_from(reason);
+                        acc.finish_reason = reason.clone();
                     }
                     if responses {
                         return false;
@@ -522,44 +642,71 @@ async fn stream_chat<E: EventEmitter>(
             }
             true
         };
+
+        let idle_timeout = Duration::from_secs(idle_timeout_secs.max(5));
         loop {
-            let Some(chunk) = stream.next().await else {
-                flush_trailing_block(&mut buf, &mut apply_block);
-                break;
+            let next_chunk = tokio::time::timeout(idle_timeout, stream.next()).await;
+            let chunk = match next_chunk {
+                Ok(Some(c)) => c,
+                Ok(None) => break,
+                Err(_) => {
+                    return Err(StreamError {
+                        message: format!(
+                            "LLM stream timed out after {}s with no data",
+                            idle_timeout.as_secs()
+                        ),
+                        category: ErrorCategory::Timeout,
+                        is_fatal_http: false,
+                    });
+                },
             };
-            let bytes = chunk.map_err(|e| {
-                sanitize_secret_text(&format!("Stream chunk error: {}", e), &secret_refs)
+            let bytes = chunk.map_err(|e| StreamError {
+                message: sanitize_secret_text(&format!("Stream chunk error: {}", e), &secret_refs),
+                category: classify_transport(&e, manual_proxy),
+                is_fatal_http: false,
             })?;
             buf.extend_from_slice(&bytes);
-            if !drain_event_blocks(&mut buf, &mut apply_block) {
-                break;
+
+            let done = !drain_event_blocks(&mut buf, |block| {
+                apply_block(block, acc, &mut stream_api_error)
+            });
+            if let Some(api_err) = stream_api_error.take() {
+                let category = classify_error_message(&api_err);
+                return Err(StreamError {
+                    message: api_err,
+                    category,
+                    is_fatal_http: matches!(
+                        category,
+                        ErrorCategory::Auth
+                            | ErrorCategory::ContextLength
+                            | ErrorCategory::InvalidConfig
+                            | ErrorCategory::NotFound
+                    ),
+                });
+            }
+            if done {
+                return acc.finish_stream(responses);
             }
         }
-        if let Some(error) = stream_error {
-            return Err(error);
+
+        // Flush any trailing SSE block without a terminating blank line at EOF.
+        let _ =
+            flush_trailing_block(&mut buf, |block| apply_block(block, acc, &mut stream_api_error));
+        if let Some(api_err) = stream_api_error.take() {
+            let category = classify_error_message(&api_err);
+            return Err(StreamError {
+                message: api_err,
+                category,
+                is_fatal_http: matches!(
+                    category,
+                    ErrorCategory::Auth
+                        | ErrorCategory::ContextLength
+                        | ErrorCategory::InvalidConfig
+                        | ErrorCategory::NotFound
+                ),
+            });
         }
-        if responses && acc.finish_reason.is_empty() {
-            return Err("Responses stream ended before completion".into());
-        }
-        if matches!(
-            acc.finish_reason.as_str(),
-            "length" | "max_tokens" | "max_output_tokens" | "content_filter"
-        ) {
-            // Retain partial assistant text, but never dispatch a truncated tool call.
-            return Ok(acc);
-        }
-        if responses
-            && calls.values().any(|call| {
-                call.id.is_empty()
-                    || call.name.is_empty()
-                    || !serde_json::from_str::<Value>(&call.arguments)
-                        .is_ok_and(|args| args.is_object())
-            })
-        {
-            return Err("Incomplete Responses function call".into());
-        }
-        acc.tool_calls = calls.into_values().collect();
-        return Ok(acc);
+        return acc.finish_stream(responses);
     }
 
     Err(last_err)
@@ -569,16 +716,27 @@ async fn stream_chat<E: EventEmitter>(
 // emit_loop_stopped helper
 // ---------------------------------------------------------------------------
 
-fn emit_loop_stopped<E: EventEmitter>(emitter: &E, session_id: &str, reason: &str, message: &str) {
-    emitter.emit(
-        "agent-loop-stopped",
-        json!({
-            "session_id": session_id,
-            "reason": reason,
-            "message": message,
-        }),
-    );
+fn emit_loop_stopped_with_category<E: EventEmitter>(
+    emitter: &E,
+    session_id: &str,
+    reason: &str,
+    message: &str,
+    category: Option<ErrorCategory>,
+) {
+    let mut payload = json!({
+        "session_id": session_id,
+        "reason": reason,
+        "message": message,
+    });
+    if let Some(cat) = category {
+        payload["category"] = json!(cat);
+    }
+    emitter.emit("agent-loop-stopped", payload);
     emitter.emit("agent-loop-done", json!({"session_id": session_id}));
+}
+
+fn emit_loop_stopped<E: EventEmitter>(emitter: &E, session_id: &str, reason: &str, message: &str) {
+    emit_loop_stopped_with_category(emitter, session_id, reason, message, None);
 }
 
 // ---------------------------------------------------------------------------
@@ -596,11 +754,10 @@ async fn emit_context_usage<S: SessionStore, E: EventEmitter>(
     };
     let visible = filter_to_post_boundary(messages);
     let spec = resolve_model_spec_for_session(session_id, settings);
-    let decision = evaluate(&visible, &spec);
     let system_prompt = settings_get_str(settings, "systemPrompt");
     let tools = settings.get("tools");
     let used = count_projected_tokens(&visible, system_prompt, tools, &spec);
-    let should_compact = used >= decision.trigger_at;
+    let decision = evaluate_with_overhead(&visible, system_prompt, tools, &spec);
     emitter.emit(
         "agent-context-usage",
         json!({
@@ -610,7 +767,7 @@ async fn emit_context_usage<S: SessionStore, E: EventEmitter>(
             "context_window": spec.context_window,
             "output_reserve": spec.output_reserve,
             "trigger_at": decision.trigger_at,
-            "should_compact": should_compact,
+            "should_compact": decision.should_compact,
             "model": spec.model_id,
         }),
     );
@@ -687,14 +844,30 @@ pub async fn run_agent_loop<S: SessionStore, E: EventEmitter>(
 
     let _ = store.update_session_status(session_id, "idle").await;
 
+    // Only remove THIS run's cancel sender (whose receiver was dropped when
+    // `run_agent_loop_inner` returned). Prevents wiping a newly started run's
+    // cancel handle after a rapid cancel + restart.
     {
         if let Ok(mut cm) = cancel_map.lock() {
-            cm.remove(session_id);
+            if cm.get(session_id).is_some_and(|tx| tx.is_closed()) {
+                cm.remove(session_id);
+            }
         }
     }
 
     if let Err(ref e) = result {
-        emitter.emit("agent-loop-error", json!({"session_id": session_id, "error": e}));
+        if e == "cancelled" {
+            emit_loop_stopped(emitter, session_id, "cancelled", "Stopped by user.");
+        } else {
+            emitter.emit(
+                "agent-loop-error",
+                json!({
+                    "session_id": session_id,
+                    "error": e,
+                    "category": classify_error_message(e),
+                }),
+            );
+        }
     }
     result
 }
@@ -712,6 +885,7 @@ struct PreparedToolCall {
     arguments: Value,
     original_config: Value,
     prepared_config: Value,
+    risk_level: Option<RiskLevel>,
     parallel_ok: bool,
 }
 
@@ -738,17 +912,6 @@ async fn run_agent_loop_inner<S: SessionStore, E: EventEmitter>(
     let user_id = new_id();
     inline_append(store, emitter, settings, &user_id, session_id, "user", user_message).await?;
 
-    let batching_instruction = TOOL_CALL_BATCHING_INSTRUCTION;
-    let system_prompt = settings_get_str(settings, "systemPrompt").map_or_else(
-        || batching_instruction.to_string(),
-        |s| format!("{}\n{}", s, batching_instruction),
-    );
-
-    let base_url = get_base_url(settings);
-    let headers = build_headers(settings)?;
-    let http_client = try_create_provider_http_client(settings)?;
-    let secrets = collect_sensitive_values(settings);
-
     let allowed_tools: HashSet<String> = settings
         .get("tools")
         .and_then(|v| v.as_array())
@@ -761,6 +924,24 @@ async fn run_agent_loop_inner<S: SessionStore, E: EventEmitter>(
                 .collect()
         })
         .unwrap_or_default();
+
+    let system_prompt = {
+        let base = settings_get_str(settings, "systemPrompt").unwrap_or("");
+        if allowed_tools.len() >= 2 {
+            if base.is_empty() {
+                TOOL_CALL_BATCHING_INSTRUCTION.trim().to_string()
+            } else {
+                format!("{}\n{}", base, TOOL_CALL_BATCHING_INSTRUCTION)
+            }
+        } else {
+            base.to_string()
+        }
+    };
+
+    let base_url = get_base_url(settings);
+    let headers = build_headers(settings)?;
+    let http_client = try_create_provider_http_client(settings)?;
+    let secrets = collect_sensitive_values(settings);
 
     let mut recent_tool_signatures: VecDeque<String> = VecDeque::with_capacity(4);
 
@@ -779,14 +960,17 @@ async fn run_agent_loop_inner<S: SessionStore, E: EventEmitter>(
         .and_then(|v| v.as_u64())
         .map(|n| n as usize)
         .unwrap_or(DEFAULT_TOKEN_BUDGET);
+    let stream_idle_timeout_secs = settings
+        .get("streamIdleTimeoutSecs")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(DEFAULT_STREAM_IDLE_TIMEOUT_SECS);
+    let auto_compact = settings.get("autoCompact").and_then(|v| v.as_bool()).unwrap_or(true);
     let loop_started_at = std::time::Instant::now();
 
-    // Create formatter based on resolved apiStyle (`completions`, `responses`, `anthropic-messages`).
-    // DeepSeek requires reasoning_content replay for tool-call turns;
-    // other providers (OpenAI o1/o3) reject it.
     let provider = settings_get_str(settings, "provider").unwrap_or("").to_lowercase();
-    let is_deepseek = provider.contains("deep_seek") || provider.contains("deepseek");
-    let openai_formatter = OpenAIChatFormatter { replay_reasoning: is_deepseek };
+    let model = settings_get_str(settings, "model").unwrap_or("gpt-4o-mini");
+    let replay_reasoning = should_replay_reasoning_content(&provider, model);
+    let openai_formatter = OpenAIChatFormatter { replay_reasoning };
     let responses_formatter = OpenAIResponsesFormatter::new();
     let anthropic_formatter = AnthropicChatFormatter;
     let api_style = resolve_api_style(settings);
@@ -795,13 +979,16 @@ async fn run_agent_loop_inner<S: SessionStore, E: EventEmitter>(
         "responses" => &responses_formatter,
         _ => &openai_formatter,
     };
-    let request_options = ChatRequestOptions::from_settings(settings);
-    let model = settings_get_str(settings, "model").unwrap_or("gpt-4o-mini");
+    let mut request_options = ChatRequestOptions::from_settings(settings);
+    if request_options.prompt_cache_key.is_none() {
+        request_options.prompt_cache_key = Some(session_id.to_owned());
+    }
 
     let mut cumulative_input_tokens: usize = 0;
     let mut iter_count: usize = 0;
     let mut consecutive_parse_failures: HashMap<String, usize> = HashMap::new();
     let mut consecutive_400_errors: usize = 0;
+    let mut retried_context_overflow = false;
     const MAX_CONSECUTIVE_400: usize = 3;
 
     loop {
@@ -853,12 +1040,18 @@ async fn run_agent_loop_inner<S: SessionStore, E: EventEmitter>(
 
         let history = ensure_tool_result_completeness(store, session_id).await?;
         let history = strip_pre_compaction(history);
-        let system_prompt_str: Option<&str> = Some(&system_prompt);
-        let chat_msgs = build_llm_messages(&history, system_prompt_str);
+        let system_prompt_str: Option<&str> =
+            (!system_prompt.trim().is_empty()).then_some(system_prompt.as_str());
+        // Pass `None` here because `formatter.build_request_with_options` injects `system_prompt_str`
+        // natively (prevents sending a duplicate system prompt on every turn).
+        let chat_msgs = build_llm_messages(&history, None);
         let spec = resolve_model_spec_for_session(session_id, settings);
-        let chat_msgs_values = llm_messages_to_values(&chat_msgs);
-        cumulative_input_tokens =
-            cumulative_input_tokens.saturating_add(count_chat_messages(&chat_msgs_values, &spec));
+        let raw_tools = settings.get("tools");
+        let projected_for_count = build_llm_messages(&history, system_prompt_str);
+        let chat_msgs_values = llm_messages_to_values(&projected_for_count);
+        let iter_input_tokens = count_chat_messages(&chat_msgs_values, &spec)
+            + raw_tools.map(|t| count_tools_tokens(t, &spec)).unwrap_or(0);
+        cumulative_input_tokens = cumulative_input_tokens.saturating_add(iter_input_tokens);
         if cumulative_input_tokens >= token_budget {
             emit_loop_stopped(
                 emitter,
@@ -871,7 +1064,6 @@ async fn run_agent_loop_inner<S: SessionStore, E: EventEmitter>(
             );
             return Ok(());
         }
-        let raw_tools = settings.get("tools");
         let body = formatter.build_request_with_options(
             model,
             system_prompt_str,
@@ -889,8 +1081,19 @@ async fn run_agent_loop_inner<S: SessionStore, E: EventEmitter>(
             }),
         );
 
-        // Stream chat with cancellation support
-        let acc = {
+        // Stream chat with cancellation and wall-clock deadline support,
+        // preserving partial output if interrupted mid-stream.
+        let mut acc = StreamAccumulator::default();
+        let remaining_wall = Duration::from_secs(
+            wall_clock_budget_secs.saturating_sub(loop_started_at.elapsed().as_secs()).max(1),
+        );
+        enum StreamOutcome {
+            Ok,
+            Err(StreamError),
+            Cancelled,
+            WallClockExceeded,
+        }
+        let outcome = {
             let stream_fut = stream_chat(
                 &http_client,
                 &base_url,
@@ -900,59 +1103,139 @@ async fn run_agent_loop_inner<S: SessionStore, E: EventEmitter>(
                 emitter,
                 formatter,
                 &secrets,
+                settings["proxyMode"] == "manual",
+                stream_idle_timeout_secs,
+                &mut acc,
             );
-            let cancel_fut = &mut cancel_rx;
+            let deadline_fut = tokio::time::sleep(remaining_wall);
             pin_mut!(stream_fut);
-            pin_mut!(cancel_fut);
-            match select(stream_fut, cancel_fut).await {
-                Either::Left((result, _)) => match result {
-                    Ok(a) => {
-                        consecutive_400_errors = 0;
-                        a
-                    },
-                    Err(e) => {
-                        let err_type = classify_error(&e).unwrap_or_default();
-                        let is_tool_msg_mismatch = e.contains("insufficient tool messages");
-                        if is_tool_msg_mismatch && consecutive_400_errors < MAX_CONSECUTIVE_400 {
-                            consecutive_400_errors += 1;
-                            let _ = inline_append(
-                                store,
-                                emitter,
-                                settings,
-                                &new_id(),
-                                session_id,
-                                "assistant",
-                                &e,
-                            )
-                            .await;
-                            continue;
-                        }
-                        let _ = inline_append(
-                            store,
-                            emitter,
-                            settings,
-                            &new_id(),
-                            session_id,
-                            "assistant",
-                            &e,
-                        )
-                        .await;
-                        if is_fatal(&err_type) || e.starts_with("LLM HTTP 4") {
-                            emitter.emit(
-                                "agent-loop-error",
-                                json!({"session_id": session_id, "error": e}),
-                            );
-                        } else {
-                            emit_loop_stopped(emitter, session_id, "llm_error", &e);
-                        }
-                        return Ok(());
-                    },
-                },
-                Either::Right((_, _)) => {
-                    return Err("cancelled".to_string());
-                },
+            pin_mut!(deadline_fut);
+            tokio::select! {
+                biased;
+                _ = &mut cancel_rx => StreamOutcome::Cancelled,
+                _ = &mut deadline_fut => StreamOutcome::WallClockExceeded,
+                res = &mut stream_fut => match res {
+                    Ok(()) => StreamOutcome::Ok,
+                    Err(err) => StreamOutcome::Err(err),
+                }
             }
         };
+
+        if !matches!(outcome, StreamOutcome::Ok)
+            && (!acc.content.is_empty() || !acc.thinking.is_empty())
+        {
+            let partial_id = new_id();
+            let payload =
+                json!({"content": acc.content, "thinking": acc.thinking, "partial": true})
+                    .to_string();
+            inline_append(store, emitter, settings, &partial_id, session_id, "assistant", &payload)
+                .await?;
+            emitter.emit(
+                "agent-loop-step-done",
+                json!({"session_id":session_id,"message_id":partial_id}),
+            );
+        }
+        match outcome {
+            StreamOutcome::Ok => {
+                consecutive_400_errors = 0;
+                retried_context_overflow = false;
+            },
+            StreamOutcome::Cancelled => return Err("cancelled".into()),
+            StreamOutcome::WallClockExceeded => {
+                emit_loop_stopped(
+                    emitter,
+                    session_id,
+                    "wall_clock_budget",
+                    &format!(
+                        "Agent paused after {}m wall-clock budget. Reply 'continue' to keep going or raise the budget in settings.",
+                        loop_started_at.elapsed().as_secs() / 60
+                    ),
+                );
+                return Ok(());
+            },
+            StreamOutcome::Err(err) => {
+                // Reactive context-length recovery: compact once and retry when autoCompact is on.
+                if err.category == ErrorCategory::ContextLength
+                    && auto_compact
+                    && acc.content.is_empty()
+                    && acc.thinking.is_empty()
+                    && !retried_context_overflow
+                {
+                    retried_context_overflow = true;
+                    let lock = store.compact_lock(session_id);
+                    let _guard = lock.lock().await;
+                    if let Ok(Some(info)) =
+                        run_compact_manual(session_id, settings, store, emitter).await
+                    {
+                        emitter.emit(
+                            "agent-loop-summary-injected",
+                            json!({
+                                "session_id": session_id,
+                                "trigger": "auto",
+                                "pre_tokens": info.pre_tokens,
+                                "post_tokens": info.post_tokens,
+                                "removed_count": info.removed_count,
+                                "fallback_keep_pairs": info.fallback_keep_pairs,
+                            }),
+                        );
+                        emit_context_usage(store, emitter, session_id, settings).await;
+                        continue;
+                    }
+                }
+                let is_tool_msg_mismatch = err.message.contains("insufficient tool messages");
+                if is_tool_msg_mismatch && consecutive_400_errors < MAX_CONSECUTIVE_400 {
+                    consecutive_400_errors += 1;
+                    continue;
+                }
+                if err.is_fatal_http {
+                    emitter.emit(
+                        "agent-loop-error",
+                        json!({
+                            "session_id": session_id,
+                            "error": err.message,
+                            "category": err.category,
+                        }),
+                    );
+                } else {
+                    emit_loop_stopped_with_category(
+                        emitter,
+                        session_id,
+                        "llm_error",
+                        &err.message,
+                        Some(err.category),
+                    );
+                }
+                return Ok(());
+            },
+        }
+
+        if let Some(ref usage) = acc.usage {
+            emitter.emit(
+                "agent-loop-usage",
+                json!({
+                    "session_id": session_id,
+                    "usage": usage,
+                }),
+            );
+        }
+        let finish_lower = acc.finish_reason.to_ascii_lowercase();
+        if matches!(finish_lower.as_str(), "length" | "max_tokens" | "max_output_tokens") {
+            emitter.emit(
+                "agent-loop-output-truncated",
+                json!({
+                    "session_id": session_id,
+                    "finish_reason": acc.finish_reason,
+                }),
+            );
+        } else if finish_lower == "content_filter" {
+            emitter.emit(
+                "agent-loop-warning",
+                json!({
+                    "session_id": session_id,
+                    "warning": "Model stopped output due to provider content filter.",
+                }),
+            );
+        }
 
         let assistant_message_id = new_id();
 
@@ -961,6 +1244,7 @@ async fn run_agent_loop_inner<S: SessionStore, E: EventEmitter>(
             .iter()
             .filter(|b| {
                 b.block_type == "redacted_thinking"
+                    || b.block_type == "reasoning_encrypted"
                     || (b.block_type == "thinking"
                         && b.signature.as_deref().is_some_and(|s| !s.is_empty()))
             })
@@ -1068,7 +1352,12 @@ async fn run_agent_loop_inner<S: SessionStore, E: EventEmitter>(
         for (tc, tool_call_id) in acc.tool_calls.iter().zip(resolved_tool_ids.iter()) {
             let tool_call_id: String = tool_call_id.clone();
             let tool_name: String = tc.name.clone();
-            let arguments_value: Value = match serde_json::from_str(&tc.arguments) {
+            let parsed_args = if tc.arguments.trim().is_empty() {
+                Ok(json!({}))
+            } else {
+                serde_json::from_str::<Value>(&tc.arguments)
+            };
+            let arguments_value: Value = match parsed_args {
                 Ok(v) => {
                     consecutive_parse_failures.remove(&tool_name);
                     v
@@ -1256,6 +1545,11 @@ async fn run_agent_loop_inner<S: SessionStore, E: EventEmitter>(
             };
 
             let parallel_ok = is_parallel_ok(&tool_name);
+            let effective_risk = preparation.risk_level.or_else(|| {
+                crate::capabilities::registry::try_registry()
+                    .and_then(|reg| reg.get_any(&tool_name))
+                    .map(|cap| cap.risk_level)
+            });
             prepared.push(PreparedToolCall {
                 tool_call_id: tool_call_id.clone(),
                 assistant_message_id: assistant_message_id.clone(),
@@ -1263,6 +1557,7 @@ async fn run_agent_loop_inner<S: SessionStore, E: EventEmitter>(
                 arguments: arguments_value.clone(),
                 original_config: resolved_config,
                 prepared_config: preparation.connection_config,
+                risk_level: effective_risk,
                 parallel_ok,
             });
         }
@@ -1400,20 +1695,8 @@ async fn ensure_tool_result_completeness<S: SessionStore>(
 /// the old messages AND the summary to the LLM, duplicating context.
 /// The boundary itself is kept so `build_llm_messages` can extract its
 /// summary as a system message.
-fn strip_pre_compaction(
-    mut history: Vec<(String, String, String)>,
-) -> Vec<(String, String, String)> {
-    let last_boundary = history.iter().rposition(|(_, role, content)| {
-        role == "system"
-            && serde_json::from_str::<Value>(content)
-                .ok()
-                .and_then(|v| v.get("_compact_boundary").and_then(|b| b.as_bool()))
-                .unwrap_or(false)
-    });
-    match last_boundary {
-        Some(idx) => history.split_off(idx),
-        None => history,
-    }
+fn strip_pre_compaction(history: Vec<(String, String, String)>) -> Vec<(String, String, String)> {
+    filter_tuples_to_post_boundary(history)
 }
 
 fn resolve_tool_connection_config(
@@ -1597,6 +1880,7 @@ async fn execute_with_retry<S: SessionStore, E: EventEmitter>(
     tool: &PreparedToolCall,
     store: &S,
     context: &ToolExecutionContext<'_, E>,
+    cancel: &watch::Receiver<bool>,
 ) -> Result<ToolEnvelope, ToolExecutionError> {
     let session_id = context.session_id;
     let emitter = context.emitter;
@@ -1604,20 +1888,58 @@ async fn execute_with_retry<S: SessionStore, E: EventEmitter>(
     let connections = context.connections;
     let confirm_map = context.confirm_map;
     let mut config = tool.prepared_config.clone();
+    let mut current_risk = tool.risk_level;
+    let timeout_secs = tool_executor
+        .tool_timeout_secs(&tool.tool_name)
+        .unwrap_or(TOOL_EXECUTION_TIMEOUT_SECS)
+        .max(1);
     let mut attempt = 0;
     let mut renewals = 0;
     loop {
+        if *cancel.borrow() {
+            return Err(ToolExecutionError::Failed("cancelled".to_string()));
+        }
         let result = tokio::time::timeout(
-            Duration::from_secs(TOOL_EXECUTION_TIMEOUT_SECS),
-            tool_executor.execute_checked(&tool.tool_name, &tool.arguments, &config),
+            Duration::from_secs(timeout_secs),
+            tool_executor.execute_checked_with_cancel(
+                &tool.tool_name,
+                &tool.arguments,
+                &config,
+                cancel,
+            ),
         )
         .await;
         let error = match result {
-            Ok(Ok(envelope)) => return Ok(envelope),
+            Ok(Ok(mut envelope)) => {
+                // Apply host redaction and hard output truncation before persisting or feeding LLM.
+                let redacted_summary = tool_executor.redact_output(&envelope.summary);
+                let orig_summary_len = redacted_summary.len();
+                let safe_summary = truncate_tool_output(redacted_summary);
+                let summary_trunc = safe_summary.len() != orig_summary_len;
+                envelope.summary = safe_summary;
+                let redacted_full = tool_executor.redact_output(&envelope.full_result);
+                if redacted_full.len() > 256 * 1024 {
+                    let cut = (0..=256 * 1024)
+                        .rev()
+                        .find(|&i| redacted_full.is_char_boundary(i))
+                        .unwrap_or(0);
+                    envelope.full_result = format!(
+                        "{}\n\n[... output truncated to 256 KB ...]",
+                        &redacted_full[..cut]
+                    );
+                    envelope.metadata.truncated = true;
+                } else {
+                    envelope.full_result = redacted_full;
+                }
+                if summary_trunc {
+                    envelope.metadata.truncated = true;
+                }
+                return Ok(envelope);
+            },
             Ok(Err(error)) => error,
             Err(_) => ToolExecutionError::Failed(format!(
                 "Tool execution timed out after {}s",
-                TOOL_EXECUTION_TIMEOUT_SECS
+                timeout_secs
             )),
         };
         match error {
@@ -1633,6 +1955,7 @@ async fn execute_with_retry<S: SessionStore, E: EventEmitter>(
                 let preparation = tool_executor
                     .prepare(&tool.tool_name, &tool.arguments, &tool.original_config, connections)
                     .map_err(ToolExecutionError::Denied)?;
+                current_risk = preparation.risk_level.or(current_risk);
                 let (tx, rx) = oneshot::channel();
                 confirm_map
                     .lock()
@@ -1663,6 +1986,10 @@ async fn execute_with_retry<S: SessionStore, E: EventEmitter>(
                 config = preparation.connection_config;
             },
             ToolExecutionError::Failed(_) => {
+                // Never auto-retry non-idempotent or Elevated/Destructive tools.
+                if !tool_executor.is_tool_idempotent(&tool.tool_name, current_risk) {
+                    return Err(error);
+                }
                 attempt += 1;
                 if attempt >= TOOL_MAX_ATTEMPTS {
                     return Err(error);
@@ -1693,6 +2020,7 @@ async fn execute_phase2_3<S: SessionStore, E: EventEmitter>(
 ) -> Result<(), String> {
     let session_id = context.session_id;
     let emitter = context.emitter;
+    let (tool_cancel_tx, tool_cancel_rx) = watch::channel(false);
     // --- Phase 2: Partition into execution groups & execute ---
     let mut all_results: Vec<ToolExecutionResult> = Vec::new();
     let mut global_cancelled = false;
@@ -1716,8 +2044,9 @@ async fn execute_phase2_3<S: SessionStore, E: EventEmitter>(
                 let index = j;
                 let tool_call_id = tool.tool_call_id.clone();
                 let tool_name = tool.tool_name.clone();
+                let child_cancel = tool_cancel_rx.clone();
                 futs.push(async move {
-                    let result = execute_with_retry(tool, store, context).await;
+                    let result = execute_with_retry(tool, store, context, &child_cancel).await;
                     ToolExecutionResult { index, tool_call_id, tool_name, result, cancelled: false }
                 });
             }
@@ -1727,6 +2056,7 @@ async fn execute_phase2_3<S: SessionStore, E: EventEmitter>(
                 tokio::select! {
                     biased;
                     _ = &mut *cancel_rx => {
+                        let _ = tool_cancel_tx.send(true);
                         global_cancelled = true;
                         break;
                     }
@@ -1761,10 +2091,12 @@ async fn execute_phase2_3<S: SessionStore, E: EventEmitter>(
             let index = group_start;
             let tool_call_id = tool.tool_call_id.clone();
             let tool_name = tool.tool_name.clone();
+            let child_cancel = tool_cancel_rx.clone();
 
             let tr = tokio::select! {
                 biased;
                 _ = &mut *cancel_rx => {
+                    let _ = tool_cancel_tx.send(true);
                     ToolExecutionResult {
                         index,
                         tool_call_id,
@@ -1773,7 +2105,7 @@ async fn execute_phase2_3<S: SessionStore, E: EventEmitter>(
                         cancelled: true,
                     }
                 }
-                r = execute_with_retry(tool, store, context) => {
+                r = execute_with_retry(tool, store, context, &child_cancel) => {
                     match r {
                         Ok(envelope) => ToolExecutionResult {
                             index,
@@ -1989,15 +2321,12 @@ pub fn confirm_tool_call(
 // Get tool full result
 // ---------------------------------------------------------------------------
 
-/// Retrieve the full result for a completed tool call.
-/// Apps that need this should implement a custom query in their SessionStore.
+/// Retrieve the full result for a completed tool call from `SessionStore`.
 pub async fn get_tool_full_result<S: SessionStore>(
-    _tool_call_id: &str,
-    _store: &S,
+    tool_call_id: &str,
+    store: &S,
 ) -> Result<String, String> {
-    Err("get_tool_full_result: not implemented in generic SessionStore; \
-         implement a custom query in your app"
-        .to_string())
+    store.get_tool_full_result(tool_call_id).await
 }
 
 // ---------------------------------------------------------------------------
@@ -2011,9 +2340,28 @@ pub async fn compact_agent_session<S: SessionStore, E: EventEmitter>(
     store: &S,
     emitter: &E,
 ) -> Result<Value, String> {
+    let (_tx, rx) = oneshot::channel();
+    compact_agent_session_cancellable(session_id, settings, store, emitter, rx).await
+}
+
+/// Cancellable variant of [`compact_agent_session`].
+pub async fn compact_agent_session_cancellable<S: SessionStore, E: EventEmitter>(
+    session_id: &str,
+    settings: &Value,
+    store: &S,
+    emitter: &E,
+    mut cancel_rx: oneshot::Receiver<()>,
+) -> Result<Value, String> {
     let lock = store.compact_lock(session_id);
     let _guard = lock.lock().await;
-    let outcome = run_compact_manual(session_id, settings, store, emitter).await?;
+    let outcome = {
+        let fut = run_compact_manual(session_id, settings, store, emitter);
+        pin_mut!(fut);
+        match select(fut, &mut cancel_rx).await {
+            Either::Left((res, _)) => res?,
+            Either::Right((_, _)) => return Err("cancelled".to_string()),
+        }
+    };
     if let Some(info) = outcome {
         emitter.emit(
             "agent-loop-summary-injected",
@@ -2031,11 +2379,10 @@ pub async fn compact_agent_session<S: SessionStore, E: EventEmitter>(
     let messages = store.load_messages_for_compact(session_id).await?;
     let visible = filter_to_post_boundary(messages);
     let spec = resolve_model_spec_for_session(session_id, settings);
-    let decision = evaluate(&visible, &spec);
     let system_prompt = settings_get_str(settings, "systemPrompt");
     let tools = settings.get("tools");
     let used = count_projected_tokens(&visible, system_prompt, tools, &spec);
-    let should_compact = used >= decision.trigger_at;
+    let decision = evaluate_with_overhead(&visible, system_prompt, tools, &spec);
     Ok(json!({
         "session_id": session_id,
         "used_tokens": used,
@@ -2043,7 +2390,7 @@ pub async fn compact_agent_session<S: SessionStore, E: EventEmitter>(
         "context_window": spec.context_window,
         "output_reserve": spec.output_reserve,
         "trigger_at": decision.trigger_at,
-        "should_compact": should_compact,
+        "should_compact": decision.should_compact,
         "model": spec.model_id,
     }))
 }
@@ -2061,11 +2408,10 @@ pub async fn get_agent_context_usage<S: SessionStore>(
     let messages = store.load_messages_for_compact(session_id).await?;
     let visible = filter_to_post_boundary(messages);
     let spec = resolve_model_spec_for_session(session_id, settings);
-    let decision = evaluate(&visible, &spec);
     let system_prompt = settings_get_str(settings, "systemPrompt");
     let tools = settings.get("tools");
     let used = count_projected_tokens(&visible, system_prompt, tools, &spec);
-    let should_compact = used >= decision.trigger_at;
+    let decision = evaluate_with_overhead(&visible, system_prompt, tools, &spec);
     Ok(json!({
         "session_id": session_id,
         "used_tokens": used,
@@ -2073,7 +2419,7 @@ pub async fn get_agent_context_usage<S: SessionStore>(
         "context_window": spec.context_window,
         "output_reserve": spec.output_reserve,
         "trigger_at": decision.trigger_at,
-        "should_compact": should_compact,
+        "should_compact": decision.should_compact,
         "model": spec.model_id,
     }))
 }
@@ -2370,6 +2716,7 @@ mod execution_authorization_tests {
             original_config: json!({}),
             prepared_config: json!({}),
             parallel_ok: false,
+            risk_level: Some(RiskLevel::Safe),
         };
         (db, store, tool)
     }
@@ -2390,8 +2737,9 @@ mod execution_authorization_tests {
             connections: &connections,
             confirm_map: &confirms,
         };
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        let result = runtime.block_on(execute_with_retry(&tool, &store, &context));
+        let result = runtime.block_on(execute_with_retry(&tool, &store, &context, &cancel_rx));
         assert!(confirms.lock().unwrap().is_empty());
         let status = db
             .0
@@ -2702,7 +3050,10 @@ mod execution_authorization_tests {
             .unwrap()
             .unwrap();
         tool.prepared_config = preparation.connection_config;
-        assert!(runtime.block_on(execute_with_retry(&tool, &store, &context)).is_ok());
+        let (_tool_cancel_tx, tool_cancel_rx) = watch::channel(false);
+        assert!(runtime
+            .block_on(execute_with_retry(&tool, &store, &context, &tool_cancel_rx))
+            .is_ok());
         let expected_attempts = MAX_CONFIRMATION_RENEWALS + 1;
         assert_eq!(host.calls.load(Ordering::SeqCst), expected_attempts);
         assert_eq!(*host.inputs.lock().unwrap(), vec![tool.original_config; expected_attempts]);
@@ -2806,5 +3157,157 @@ mod execution_authorization_tests {
         )
         .expect("explicit connection_id should resolve even when global registry is absent");
         assert_eq!(resolved_custom, json!({"connectionId": "1"}));
+    }
+
+    #[test]
+    fn stream_accumulator_btreemap_avoids_ghost_tool_calls_at_nonzero_indices() {
+        let mut acc = StreamAccumulator::default();
+        // Simulate Anthropic / Responses where index 0 is thinking, index 1 is text,
+        // and index 2 is the actual tool call.
+        acc.tool_calls_by_index.insert(
+            2,
+            AccTool { id: "toolu_1".into(), name: "read_terminal".into(), arguments: "{}".into() },
+        );
+        acc.finish_stream(false).unwrap();
+        assert_eq!(acc.tool_calls.len(), 1);
+        assert_eq!(acc.tool_calls[0].id, "toolu_1");
+        assert_eq!(acc.tool_calls[0].name, "read_terminal");
+    }
+
+    #[test]
+    fn non_idempotent_elevated_tool_is_never_auto_retried() {
+        struct FailingWriteHost {
+            calls: AtomicUsize,
+        }
+        #[async_trait::async_trait]
+        impl ToolExecutor for FailingWriteHost {
+            async fn execute(
+                &self,
+                _tool_name: &str,
+                _arguments: &Value,
+                _connection_config: &Value,
+            ) -> Result<ToolEnvelope, String> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Err("transient network glitch".into())
+            }
+        }
+        let (_db, store, mut tool) = setup();
+        tool.risk_level = Some(RiskLevel::Elevated);
+        let host = FailingWriteHost { calls: AtomicUsize::new(0) };
+        let confirms = Arc::new(Mutex::new(HashMap::new()));
+        let emitter =
+            Emitter { confirms: confirms.clone(), approve: true, events: Mutex::new(Vec::new()) };
+        let connections = HashMap::new();
+        let context = ToolExecutionContext {
+            session_id: "chat",
+            emitter: &emitter,
+            tool_executor: &host,
+            connections: &connections,
+            confirm_map: &confirms,
+        };
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let res = runtime.block_on(execute_with_retry(&tool, &store, &context, &cancel_rx));
+        assert!(res.is_err());
+        assert_eq!(host.calls.load(Ordering::SeqCst), 1, "Elevated tool must execute at most once");
+    }
+}
+
+#[cfg(test)]
+mod responses_stream_tests {
+    use super::*;
+
+    struct Sink;
+    impl EventEmitter for Sink {
+        fn emit(&self, _: &str, _: Value) {}
+    }
+
+    async fn replay(events: &[Value]) -> Result<StreamAccumulator, String> {
+        use std::io::{Read, Write};
+
+        let data: String = events.iter().map(|event| format!("data: {event}\n\n")).collect();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut [0; 4096]).unwrap();
+            let size = data.len();
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {size}\r\n\r\n{data}").unwrap();
+        });
+        let mut acc = StreamAccumulator::default();
+        stream_chat(
+            &reqwest::Client::builder().no_proxy().build().unwrap(),
+            &url,
+            Default::default(),
+            json!({}),
+            "s",
+            &Sink,
+            &OpenAIResponsesFormatter::new(),
+            &[],
+            false,
+            10,
+            &mut acc,
+        )
+        .await
+        .map_err(|e| e.message)?;
+        Ok(acc)
+    }
+
+    fn added(arguments: &str) -> Value {
+        json!({
+            "type": "response.output_item.added",
+            "output_index": 1,
+            "item": {"type":"function_call","call_id":"a","name":"lookup","arguments":arguments}
+        })
+    }
+
+    #[tokio::test]
+    async fn reasoning_before_call_preserves_only_the_call() {
+        let result = replay(&[
+            json!({"type":"response.output_item.added","output_index":0,"item":{"type":"reasoning"}}),
+            added(""),
+            json!({"type":"response.function_call_arguments.delta","output_index":1,"delta":"{}"}),
+            json!({"type":"response.completed"}),
+        ]).await.unwrap();
+        assert_eq!(result.tool_calls.len(), 1);
+        assert_eq!(result.tool_calls[0].name, "lookup");
+    }
+
+    #[tokio::test]
+    async fn provider_failure_is_propagated() {
+        let error =
+            replay(&[json!({"type":"response.failed","response":{"error":{"message":"failed"}}})])
+                .await
+                .err()
+                .unwrap();
+        assert!(error.contains("failed"));
+    }
+
+    #[tokio::test]
+    async fn eof_before_completion_rejects_even_valid_arguments() {
+        assert!(replay(&[added("{}")]).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn completion_cannot_authorize_missing_or_malformed_arguments() {
+        for arguments in ["", "{", "null", "[]"] {
+            assert!(replay(&[added(arguments), json!({"type":"response.completed"})])
+                .await
+                .is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn incomplete_response_preserves_text_without_dispatching_a_call() {
+        let result = replay(&[
+            json!({"type":"response.output_text.delta","delta":"Partial"}),
+            added("{}"),
+            json!({"type":"response.incomplete"}),
+        ])
+        .await
+        .unwrap();
+        assert!(result.tool_calls.is_empty());
+        assert_eq!(result.content, "Partial");
+        assert_eq!(result.finish_reason, "length");
     }
 }

@@ -124,16 +124,101 @@ pub fn migrate(db: &AgentDb) -> Result<(), String> {
             .map_err(|e| format!("Failed to set user_version: {e}"))?;
     }
 
+    // Desktop hosts already used version 2 for pinning and archiving.
+    // Earlier shared v2 builds also need the desktop indexes.
+    if current_version < 3 {
+        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        let existing_cols = table_columns(&conn, "agent_sessions")?;
+        let additive = [
+            ("scope_id", "ALTER TABLE agent_sessions ADD COLUMN scope_id TEXT"),
+            ("pinned_at", "ALTER TABLE agent_sessions ADD COLUMN pinned_at INTEGER"),
+            ("archived_at", "ALTER TABLE agent_sessions ADD COLUMN archived_at INTEGER"),
+            (
+                "title_customized",
+                "ALTER TABLE agent_sessions ADD COLUMN title_customized INTEGER NOT NULL DEFAULT 0",
+            ),
+        ];
+        for (col, sql) in additive {
+            if !existing_cols.iter().any(|c| c == col) {
+                conn.execute(sql, [])
+                    .map_err(|e| format!("Failed to add column {col} to agent_sessions: {e}"))?;
+            }
+        }
+
+        conn.execute_batch(
+            r#"
+            CREATE INDEX IF NOT EXISTS idx_agent_sessions_pinned
+                ON agent_sessions(pinned_at) WHERE pinned_at IS NOT NULL;
+            CREATE INDEX IF NOT EXISTS idx_agent_sessions_archived
+                ON agent_sessions(archived_at) WHERE archived_at IS NOT NULL;
+            CREATE INDEX IF NOT EXISTS idx_agent_sessions_scope
+                ON agent_sessions(scope_id, updated_at DESC);
+
+            CREATE TABLE IF NOT EXISTS agent_audit_log (
+                id TEXT PRIMARY KEY,
+                timestamp_ms INTEGER NOT NULL,
+                actor_kind TEXT NOT NULL,
+                actor_name TEXT NOT NULL,
+                target_id TEXT,
+                target_label TEXT,
+                session_id TEXT,
+                tool_name TEXT NOT NULL,
+                command_or_summary TEXT NOT NULL,
+                risk_level TEXT NOT NULL,
+                decision TEXT NOT NULL,
+                exit_status INTEGER,
+                duration_ms INTEGER,
+                error TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_agent_audit_log_time
+                ON agent_audit_log(timestamp_ms DESC);
+            CREATE INDEX IF NOT EXISTS idx_agent_audit_log_target
+                ON agent_audit_log(target_id, timestamp_ms DESC);
+
+            PRAGMA user_version = 3;
+            "#,
+        )
+        .map_err(|e| format!("Failed to apply version-3 migration: {e}"))?;
+        tx.commit().map_err(|e| e.to_string())?;
+    }
+
     Ok(())
 }
 
-/// Reset stuck sessions (status="running" → "idle") on startup recovery.
+fn table_columns(conn: &rusqlite::Connection, table: &str) -> Result<Vec<String>, String> {
+    let mut stmt = conn
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .map_err(|e| format!("Failed to inspect {table}: {e}"))?;
+    let rows = stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(|e| format!("Failed to read {table} columns: {e}"))?;
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|e| format!("Failed to collect {table} columns: {e}"))
+}
+
+/// Reset stuck sessions (`running` or `waiting_confirmation` → `idle`) and
+/// orphaned in-flight `agent_tool_calls` (`pending` / `approved` / `executing`
+/// → `interrupted`) on startup recovery.
 pub fn recover_stuck_sessions(conn: &rusqlite::Connection) -> Result<(), String> {
-    let changed = conn
-        .execute("UPDATE agent_sessions SET status = 'idle' WHERE status = 'running'", [])
+    let sessions_changed = conn
+        .execute(
+            "UPDATE agent_sessions SET status = 'idle' \
+             WHERE status IN ('running', 'waiting_confirmation')",
+            [],
+        )
         .map_err(|e| e.to_string())?;
-    if changed > 0 {
-        eprintln!("[db] Reset {} stuck agent session(s) from 'running' to 'idle'", changed);
+    let tools_changed = conn
+        .execute(
+            "UPDATE agent_tool_calls SET status = 'interrupted' \
+             WHERE status IN ('pending', 'approved', 'executing')",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+    if sessions_changed > 0 || tools_changed > 0 {
+        eprintln!(
+            "[db] Recovered {} stuck session(s) and {} orphaned tool call(s)",
+            sessions_changed, tools_changed
+        );
     }
     Ok(())
 }
