@@ -141,6 +141,10 @@ fn classify_family(model: &str) -> ModelFamily {
     if model.starts_with("claude-") {
         if model.contains("4-6")
             || model.contains("4.6")
+            || matches_family(model, "claude-opus-4-7")
+            || matches_family(model, "claude-opus-4.7")
+            || matches_family(model, "claude-opus-4-8")
+            || matches_family(model, "claude-opus-4.8")
             || model.contains("-opus-5")
             || model.contains("-sonnet-5")
             || model.contains("-haiku-5")
@@ -584,10 +588,9 @@ pub fn apply_anthropic_reasoning(
     max_output_tokens: Option<u32>,
     supports_reasoning_override: Option<bool>,
 ) {
-    if let Some(tokens) = max_output_tokens {
-        if tokens > 0 {
-            body.insert("max_tokens".to_string(), json!(tokens));
-        }
+    let explicit_limit = max_output_tokens.filter(|&n| n > 0).map(u64::from);
+    if let Some(limit) = explicit_limit {
+        body.insert("max_tokens".to_string(), json!(limit));
     }
 
     if effort == ReasoningEffort::Auto {
@@ -626,17 +629,29 @@ pub fn apply_anthropic_reasoning(
         body.insert("thinking".to_string(), json!({ "type": "adaptive" }));
         body.insert("output_config".to_string(), json!({ "effort": effort_str }));
         let current_max = body.get("max_tokens").and_then(Value::as_u64).unwrap_or(4096);
-        if current_max < 16_384 && matches!(effective, ReasoningEffort::High | ReasoningEffort::Max)
+        if explicit_limit.is_none()
+            && current_max < 16_384
+            && matches!(effective, ReasoningEffort::High | ReasoningEffort::Max)
         {
             body.insert("max_tokens".to_string(), json!(16_384));
         }
     } else {
-        let budget_tokens: u64 = match effective {
+        let requested_budget: u64 = match effective {
             ReasoningEffort::Low => 2_048,
             ReasoningEffort::Medium => 8_192,
             ReasoningEffort::High => 16_384,
             ReasoningEffort::Max => 32_768,
             _ => return,
+        };
+        // Manual thinking requires at least 1024 tokens and a strictly larger output limit.
+        // Leave room for the answer without overriding the caller's explicit cap.
+        let budget_tokens = match explicit_limit {
+            Some(limit) if limit <= 1_024 => {
+                body.insert("thinking".to_string(), json!({ "type": "disabled" }));
+                return;
+            },
+            Some(limit) => requested_budget.min((limit - 1_024).max(1_024)),
+            None => requested_budget,
         };
         body.insert(
             "thinking".to_string(),
@@ -644,7 +659,7 @@ pub fn apply_anthropic_reasoning(
         );
         let current_max = body.get("max_tokens").and_then(Value::as_u64).unwrap_or(4096);
         let min_required = budget_tokens.saturating_add(4_096);
-        if current_max <= budget_tokens {
+        if explicit_limit.is_none() && current_max <= budget_tokens {
             body.insert("max_tokens".to_string(), json!(min_required));
         }
     }
@@ -733,6 +748,53 @@ mod tests {
         assert_eq!(snap_reasoning_effort(ReasoningEffort::Max, &glm), ReasoningEffort::Max);
         assert_eq!(snap_reasoning_effort(ReasoningEffort::Medium, &glm), ReasoningEffort::High);
         assert_eq!(snap_reasoning_effort(ReasoningEffort::Off, &glm), ReasoningEffort::Low);
+    }
+
+    #[test]
+    fn adaptive_thinking_respects_explicit_limits_on_gateways_and_direct_models() {
+        for model in [
+            "claude-sonnet-4-6",
+            "claude-opus-4-7",
+            "claude-opus-4-8",
+            "anthropic/claude-opus-4.7:latest",
+            "anthropic/claude-opus-4.8",
+        ] {
+            let mut body = Map::new();
+            apply_anthropic_reasoning(
+                &mut body,
+                "anthropic",
+                model,
+                ReasoningEffort::High,
+                Some(4096),
+                None,
+            );
+            assert_eq!(body["thinking"], json!({"type": "adaptive"}), "{model}");
+            assert_eq!(body["output_config"]["effort"], "high");
+            assert_eq!(body["max_tokens"], 4096);
+        }
+    }
+
+    #[test]
+    fn manual_thinking_fits_the_explicit_output_limit() {
+        for limit in [512, 1024, 1025, 4096, 16_384, 64_000] {
+            let mut body = Map::new();
+            apply_anthropic_reasoning(
+                &mut body,
+                "anthropic",
+                "claude-sonnet-4-5",
+                ReasoningEffort::High,
+                Some(limit),
+                None,
+            );
+            assert_eq!(body["max_tokens"], limit);
+            if limit <= 1024 {
+                assert_eq!(body["thinking"], json!({"type": "disabled"}));
+            } else {
+                let budget = body["thinking"]["budget_tokens"].as_u64().unwrap();
+                assert!((1024..u64::from(limit)).contains(&budget));
+                assert_eq!(budget, u64::from((limit - 1024).clamp(1024, 16_384)));
+            }
+        }
     }
 
     #[test]

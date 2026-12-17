@@ -149,6 +149,11 @@ impl ChatFormatter for OpenAIChatFormatter {
         }
         let v: Value =
             serde_json::from_str(data).map_err(|e| format!("JSON parse error: {}", e))?;
+        if let Some(err) = v.get("error").filter(|err| !err.is_null()) {
+            let msg =
+                err.get("message").and_then(|m| m.as_str()).unwrap_or("Unknown OpenAI API error");
+            return Err(format!("OpenAI API error: {}", msg));
+        }
         let choice =
             v.get("choices").and_then(|c| c.get(0)).ok_or_else(|| "no choices".to_string())?;
         let delta = choice.get("delta").ok_or_else(|| "no delta".to_string())?;
