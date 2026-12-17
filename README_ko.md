@@ -17,7 +17,7 @@
 [![Glama MCP Server](https://glama.ai/mcp/servers/geek-fun/data-studio-agent/badges/score.svg)](https://glama.ai/mcp/servers/geek-fun/data-studio-agent)
 
 <p>
-  <img src="https://img.shields.io/badge/SQL-70%2B%20databases%20via%20SqlKit-336791"/>
+  <img src="https://img.shields.io/badge/SQL-68%20connection%20profiles%20via%20SqlKit-336791"/>
   <img src="https://img.shields.io/badge/NoSQL-Elasticsearch%20%7C%20OpenSearch%20%7C%20MongoDB%20%7C%20DynamoDB-47A248"/>
   <img src="https://img.shields.io/badge/MCP-000000&logo=modelcontextprotocol&logoColor=white"/>
   <img src="https://img.shields.io/badge/Claude%20Code%20%7C%20Cursor%20%7C%20OpenCode%20%7C%20Codex%20%7C%20Cline-7C3AED"/>
@@ -27,7 +27,7 @@
   <img src="docs/images/data-studio-terminal.gif" alt="자연어로 데이터베이스에 물어보기 — 라이브 데모" width="720"/>
 </p>
 
-[📖 제품 페이지](https://www.geekfun.club/products/data-studio-agent/) · [npm](https://www.npmjs.com/package/@geek-fun/data-studio-mcp) · [dockit](https://github.com/geek-fun/dockit) · [sqlkit](https://github.com/geek-fun/sqlkit) · [릴리스](https://github.com/geek-fun/data-studio-agent/releases)
+[📖 제품 페이지](https://www.geekfun.club/products/data-studio-agent/) · [npm](https://www.npmjs.com/package/@geek-fun/data-studio-mcp) · [DocKit](https://github.com/geek-fun/dockit) · [SqlKit](https://github.com/geek-fun/sqlkit) · [릴리스](https://github.com/geek-fun/data-studio-agent/releases)
 
 [English](README.md) · [简体中文](README_zh.md) · [Português (BR)](README_pt-BR.md) · [日本語](README_ja.md) · 한국어 · [Español](README_es.md)
 
@@ -35,9 +35,9 @@
 
 ---
 
-이 리포지토리에는 **Data Studio MCP Server**가 포함되어 있습니다. [Model Context Protocol](https://modelcontextprotocol.io/) 서버로서, [dockit](https://github.com/geek-fun/dockit) 및 [sqlkit](https://github.com/geek-fun/sqlkit) 데스크톱 앱을 통해 AI 코딩 에이전트에 데이터베이스 직접 접근을 제공합니다.
+이 리포지토리에는 **Data Studio MCP Server**가 포함되어 있습니다. [Model Context Protocol](https://modelcontextprotocol.io/) 서버로서, [DocKit](https://github.com/geek-fun/dockit) 및 [SqlKit](https://github.com/geek-fun/sqlkit) 데스크톱 앱을 통해 AI 코딩 에이전트에 데이터베이스 직접 접근을 제공합니다.
 
-- **SQL**(sqlkit 통해): **70개 이상의 데이터베이스**(PostgreSQL, MySQL, SQL Server, Oracle, SQLite, DuckDB, ClickHouse, Snowflake, BigQuery 등)
+- **SQL**(sqlkit 통해): **68개 연결 프로필**(PostgreSQL, MySQL, SQL Server, Oracle, SQLite, DuckDB, ClickHouse, Snowflake, BigQuery 등)
 - **NoSQL**(dockit 통해): Elasticsearch, OpenSearch, MongoDB, DynamoDB
 
 ## 주요 기능
@@ -52,7 +52,9 @@
 
 ### 1. 사전 요구 사항
 
-[dockit](https://github.com/geek-fun/dockit) 및/또는 [sqlkit](https://github.com/geek-fun/sqlkit)을 설치하고 실행한 다음, 데이터베이스 연결을 추가하고 **설정 → MCP Bridge → 자동 시작**이 활성화되어 있는지 확인하세요(기본값은 활성화입니다). SQL + NoSQL 전체 도구 세트를 사용하려면 두 앱을 모두 설치하세요.
+MCP 패키지는 오픈 소스입니다. SqlKit 또는 DocKit의 로컬 브리지에는 [GEEKFUN Data Studio Ultimate 또는 7일 체험판](https://www.geekfun.club/ko/pricing)이 필요합니다. 개발용 읽기 전용 연결 하나로 시작하세요.
+
+[DocKit](https://github.com/geek-fun/dockit) 및/또는 [SqlKit](https://github.com/geek-fun/sqlkit)을 설치하고 실행한 다음, 데이터베이스 연결을 추가하고 **설정 → MCP Bridge → 자동 시작**이 활성화되어 있는지 확인하세요(기본값은 활성화입니다). SQL + NoSQL 전체 도구 세트를 사용하려면 두 앱을 모두 설치하세요.
 
 ### 2. MCP 서버 설치
 
@@ -169,10 +171,10 @@ dockit/sqlkit에서 **설정 → MCP Bridge**를 열어 에이전트가 할 수 
 
 ## 엔터프라이즈급 보안
 
-LLM은 데이터에 대한 폭넓은 접근 권한을 갖지만, 자격 증명은 절대 볼 수 없습니다. 정책 모델이 모든 기능을 위험 수준별로 통제합니다.
+앱은 연결 권한에 따라 각 도구 요청을 확인합니다.
 
-- **자격 증명은 앱 밖으로 나가지 않습니다.** LLM에게 보이는 것은 불투명한 `connection_id`뿐입니다. 실제 자격 증명은 dockit/sqlkit 내부에서 처리되며 MCP 경계를 넘지 않습니다. 비밀번호와 키는 사용자의 머신, 사용자의 앱 안에 머무릅니다.
-- **ID 기반 리소스 접근.** 에이전트는 오직 연결 ID로만 데이터베이스에 접근합니다. 자격 증명은 프롬프트나 도구 인수에 나타나지 않으므로, 모델이 연결 시크릿을 획득하거나 유출할 경로가 없습니다.
+- `connection_id`로 저장된 연결을 선택하면 앱이 로컬에서 인증 정보를 가져옵니다.
+- AI 제공업체에 스키마와 쿼리 결과가 전달될 수 있습니다. 프롬프트와 결과에 비밀 정보를 포함하지 마세요.
 - **3단계 권한 모델.** 읽기 전용 / 데이터 읽기-쓰기 / 전체 접근 모드가 모든 기능을 위험 수준별로 통제하며, 연결별 재정의도 지원합니다. 어떤 연결이든 읽기 전용으로 표시하거나 특정 작업을 허용 목록에 지정할 수 있습니다.
 - **명시적 사용자 확인.** 파괴적 작업(DELETE, DROP, TRUNCATE)은 정책에서 `Ask`로 표시됩니다. 클라이언트는 파괴적인 작업이 실행되기 전에 사용자에게 명시적인 확인을 요청합니다.
 - **작업 수준 문 분류.** SQL은 실행 전에 문 유형(읽기 / 쓰기 / 삭제 / DDL)별로 파싱되고 분류됩니다. 쓰기 전용 도구는 DELETE 문을 거부하고, 삭제 도구는 DDL을 거부합니다.
@@ -333,7 +335,7 @@ MCP 서버는 얇은 라우팅 계층입니다. 모든 데이터베이스 드라
 
 ## 개발자용
 
-이 리포지토리에는 **data-studio-agent Rust 프레임워크**도 포함되어 있습니다. 이는 [dockit](https://github.com/geek-fun/dockit)과 [sqlkit](https://github.com/geek-fun/sqlkit)의 내장 어시스턴트를 구동하는 공유 AI 에이전트 루프(프로바이더 어댑터, 스트리밍, 도구 호출, 컨텍스트 압축)입니다.
+이 리포지토리에는 **data-studio-agent Rust 프레임워크**도 포함되어 있습니다. 이는 [DocKit](https://github.com/geek-fun/dockit)과 [SqlKit](https://github.com/geek-fun/sqlkit)의 내장 어시스턴트를 구동하는 공유 AI 에이전트 루프(프로바이더 어댑터, 스트리밍, 도구 호출, 컨텍스트 압축)입니다.
 
 설치, 아키텍처, 통합 가이드는 [crates/data-studio-agent/README.md](crates/data-studio-agent/README.md)를 참고하세요.
 

@@ -17,7 +17,7 @@
 [![Glama MCP Server](https://glama.ai/mcp/servers/geek-fun/data-studio-agent/badges/score.svg)](https://glama.ai/mcp/servers/geek-fun/data-studio-agent)
 
 <p>
-  <img src="https://img.shields.io/badge/SQL-70%2B%20databases%20via%20SqlKit-336791"/>
+  <img src="https://img.shields.io/badge/SQL-68%20connection%20profiles%20via%20SqlKit-336791"/>
   <img src="https://img.shields.io/badge/NoSQL-Elasticsearch%20%7C%20OpenSearch%20%7C%20MongoDB%20%7C%20DynamoDB-47A248"/>
   <img src="https://img.shields.io/badge/MCP-000000&logo=modelcontextprotocol&logoColor=white"/>
   <img src="https://img.shields.io/badge/Claude%20Code%20%7C%20Cursor%20%7C%20OpenCode%20%7C%20Codex%20%7C%20Cline-7C3AED"/>
@@ -27,7 +27,7 @@
   <img src="docs/images/data-studio-terminal.gif" alt="Ask your database in plain language — live demo" width="720"/>
 </p>
 
-[📖 Product Page](https://www.geekfun.club/products/data-studio-agent/) · [npm](https://www.npmjs.com/package/@geek-fun/data-studio-mcp) · [dockit](https://github.com/geek-fun/dockit) · [sqlkit](https://github.com/geek-fun/sqlkit) · [Releases](https://github.com/geek-fun/data-studio-agent/releases)
+[📖 Product Page](https://www.geekfun.club/products/data-studio-agent/) · [npm](https://www.npmjs.com/package/@geek-fun/data-studio-mcp) · [DocKit](https://github.com/geek-fun/dockit) · [SqlKit](https://github.com/geek-fun/sqlkit) · [Releases](https://github.com/geek-fun/data-studio-agent/releases)
 
 English · [简体中文](README_zh.md) · [Português (BR)](README_pt-BR.md) · [日本語](README_ja.md) · [한국어](README_ko.md) · [Español](README_es.md)
 
@@ -35,9 +35,9 @@ English · [简体中文](README_zh.md) · [Português (BR)](README_pt-BR.md) ·
 
 ---
 
-This repository contains the **Data Studio MCP Server**, a [Model Context Protocol](https://modelcontextprotocol.io/) server that gives AI coding agents direct access to your databases through the [dockit](https://github.com/geek-fun/dockit) and [sqlkit](https://github.com/geek-fun/sqlkit) desktop apps.
+This repository contains the **Data Studio MCP Server**, a [Model Context Protocol](https://modelcontextprotocol.io/) server that gives AI coding agents direct access to your databases through the [DocKit](https://github.com/geek-fun/dockit) and [SqlKit](https://github.com/geek-fun/sqlkit) desktop apps.
 
-- **SQL** (via sqlkit): **70+ databases** (PostgreSQL, MySQL, SQL Server, Oracle, SQLite, DuckDB, ClickHouse, Snowflake, BigQuery, and more)
+- **SQL** (via sqlkit): **68 connection profiles** (PostgreSQL, MySQL, SQL Server, Oracle, SQLite, DuckDB, ClickHouse, Snowflake, BigQuery, and more)
 - **NoSQL** (via dockit): Elasticsearch, OpenSearch, MongoDB, DynamoDB
 
 ## Features
@@ -52,7 +52,9 @@ This repository contains the **Data Studio MCP Server**, a [Model Context Protoc
 
 ### 1. Prerequisites
 
-Install and launch [dockit](https://github.com/geek-fun/dockit) and/or [sqlkit](https://github.com/geek-fun/sqlkit), add a database connection, and make sure **Settings → MCP Bridge → Auto-start** is enabled (it is by default). Install both apps for the full SQL + NoSQL tool set.
+The MCP package is open source. To enable the local bridge in SqlKit or DocKit, sign in with [GEEKFUN Data Studio Ultimate or the 7-day trial](https://www.geekfun.club/pricing). Start with one read-only development connection.
+
+Install and launch [DocKit](https://github.com/geek-fun/dockit) and/or [SqlKit](https://github.com/geek-fun/sqlkit), add a database connection, and make sure **Settings → MCP Bridge → Auto-start** is enabled (it is by default). Install both apps for the full SQL + NoSQL tool set.
 
 ### 2. Install the MCP server
 
@@ -169,10 +171,10 @@ The agent reads schemas, runs queries, and explores your data, then shows you ev
 
 ## Enterprise-grade security
 
-The LLM gets broad access to your data, but it never sees your credentials. The policy model gates every capability by risk level.
+The desktop app checks each tool request against the permissions for the selected connection.
 
-- **Credentials never leave the apps.** The LLM only ever sees an opaque `connection_id`. Real credentials are resolved inside dockit/sqlkit and never cross the MCP boundary. Your passwords and keys stay on your machine, in your app.
-- **ID-based resource access.** Agents access databases strictly by connection ID. Credentials never appear in prompts or tool arguments, so there is no path for the model to obtain or exfiltrate connection secrets.
+- Use `connection_id` to select a saved connection. The app resolves the database credentials locally.
+- Tool results can include schema details and data rows. Check what your AI provider receives and keep secrets out of prompts and query results.
 - **Three-tier permission model.** Read Only / Data Read-Write / Full Access modes gate every capability by risk level, with per-connection overrides. You can mark any connection read-only or allowlist specific actions.
 - **Explicit user confirmation.** Destructive operations (DELETE, DROP, TRUNCATE) surface as `Ask` in the policy. The client prompts the user for explicit confirmation before anything destructive runs.
 - **Action-level statement classification.** SQL is parsed and classified by statement kind (Read / Write / Delete / DDL) before execution. Write-only tools reject DELETE statements; delete tools reject DDL.
@@ -333,7 +335,7 @@ The MCP server is a thin routing layer. All database drivers, SSH tunnels, and c
 
 ## For developers
 
-This repository also contains the **data-studio-agent Rust framework**, the shared AI agent loop (provider adapters, streaming, tool calling, context compaction) that powers the built-in assistants in [dockit](https://github.com/geek-fun/dockit) and [sqlkit](https://github.com/geek-fun/sqlkit).
+This repository also contains the **data-studio-agent Rust framework**, the shared AI agent loop (provider adapters, streaming, tool calling, context compaction) that powers the built-in assistants in [DocKit](https://github.com/geek-fun/dockit) and [SqlKit](https://github.com/geek-fun/sqlkit).
 
 See [crates/data-studio-agent/README.md](crates/data-studio-agent/README.md) for installation, architecture, and integration guides.
 

@@ -13,13 +13,13 @@
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg&logo=apache)](https://github.com/geek-fun/data-studio-agent/blob/master/LICENSE)
 
 <p>
-  <img src="https://img.shields.io/badge/SQL-70%2B%20databases%20via%20SqlKit-336791"/>
+  <img src="https://img.shields.io/badge/SQL-68%20connection%20profiles%20via%20SqlKit-336791"/>
   <img src="https://img.shields.io/badge/NoSQL-Elasticsearch%20%7C%20OpenSearch%20%7C%20MongoDB%20%7C%20DynamoDB-47A248"/>
   <img src="https://img.shields.io/badge/MCP-000000&logo=modelcontextprotocol&logoColor=white"/>
   <img src="https://img.shields.io/badge/TypeScript-3178C6?logo=typescript&logoColor=white"/>
 </p>
 
-[📖 产品页](https://www.geekfun.club/zh/products/data-studio-agent/) · [npm](https://www.npmjs.com/package/@geek-fun/data-studio-mcp) · [dockit](https://github.com/geek-fun/dockit) · [sqlkit](https://github.com/geek-fun/sqlkit) · [Releases](https://github.com/geek-fun/data-studio-agent/releases)
+[📖 产品页](https://www.geekfun.club/zh/products/data-studio-agent/) · [npm](https://www.npmjs.com/package/@geek-fun/data-studio-mcp) · [DocKit](https://github.com/geek-fun/dockit) · [SqlKit](https://github.com/geek-fun/sqlkit) · [Releases](https://github.com/geek-fun/data-studio-agent/releases)
 
 [English](README.md) · 简体中文
 
@@ -29,14 +29,16 @@
 
 让你的 AI 编程助手（Claude Code、Cursor、Windsurf、OpenCode、Codex）安全访问所有数据库。直接用自然语言提问，让它查询数据、查看表结构、编写 SQL 或 NoSQL 查询。支持：
 
-- **SQL 数据库**（通过 [sqlkit](https://github.com/geek-fun/sqlkit)）：**70+ 种数据库**（PostgreSQL、MySQL、SQL Server、Oracle、SQLite、DuckDB、ClickHouse、Snowflake、BigQuery 等）
-- **NoSQL 数据库**（通过 [dockit](https://github.com/geek-fun/dockit)）：Elasticsearch、OpenSearch、MongoDB、DynamoDB
+- **SQL 数据库**（通过 [SqlKit](https://github.com/geek-fun/sqlkit)）：**68 种连接配置**（PostgreSQL、MySQL、SQL Server、Oracle、SQLite、DuckDB、ClickHouse、Snowflake、BigQuery 等）
+- **NoSQL 数据库**（通过 [DocKit](https://github.com/geek-fun/dockit)）：Elasticsearch、OpenSearch、MongoDB、DynamoDB
 
 如果已经装了桌面应用，只需两步：安装本包，然后把它加到你的 AI 工具里。无需部署服务器、无需管理 API Key。一切都在你本机运行。
 
 ## 环境要求
 
-1. 安装 [dockit](https://github.com/geek-fun/dockit) 和/或 [sqlkit](https://github.com/geek-fun/sqlkit)（免费、开源）
+MCP 包开源。在 SqlKit 或 DocKit 中启用本地桥接需要登录具有 [GEEKFUN Data Studio 旗舰版或 7 天试用权限](https://www.geekfun.club/zh/pricing)的账号。首次使用建议只授权一个只读开发连接。
+
+1. 安装 [DocKit](https://github.com/geek-fun/dockit) 和/或 [SqlKit](https://github.com/geek-fun/sqlkit)（免费、开源）
 2. 启动应用并添加至少一个数据库连接
 3. 确认 **设置 → MCP Bridge → 自动启动** 已开启（默认开启）
 
@@ -123,10 +125,10 @@ AI 助手可以查看表结构、运行查询、探索你的数据，然后展�
 
 ## 企业级安全
 
-LLM 能对你的数据做很多事，但它永远看不到你的凭据。策略模型按风险等级管控每个能力。
+桌面应用会根据所选连接的权限检查每次工具请求。
 
-- **凭据永不离开应用。** LLM 只能看到一个不透明的 `connection_id`。真实凭据在 dockit/sqlkit 内部解析，绝不跨越 MCP 边界。你的密码和密钥始终留在本机、留在应用里。
-- **基于 ID 的资源访问。** 代理严格通过连接 ID 访问数据库。凭据不会出现在提示词或工具参数中，模型没有途径获取或泄露连接密钥。
+- 使用 `connection_id` 选择已保存的连接，由桌面应用在本地读取数据库凭据。
+- 工具结果可能包含表结构和数据行。请确认模型服务商接收的数据范围，避免在提示词和查询结果中包含密钥。
 - **三级权限模型。** 只读 / 数据读写 / 完全访问三种模式按风险等级管控每个能力，外加连接级覆盖。你可以将任意连接标记为只读，或按操作白名单放行。
 - **显式用户确认。** 破坏性操作（DELETE、DROP、TRUNCATE）在策略中标记为 `Ask`。客户端在执行任何破坏性操作前都会弹出显式确认。
 - **操作级语句分类。** SQL 在执行前按语句类型解析分类（读 / 写 / 删除 / DDL）。只写工具拒绝 DELETE 语句；删除工具拒绝 DDL。

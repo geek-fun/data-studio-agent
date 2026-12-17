@@ -17,7 +17,7 @@
 [![Glama MCP Server](https://glama.ai/mcp/servers/geek-fun/data-studio-agent/badges/score.svg)](https://glama.ai/mcp/servers/geek-fun/data-studio-agent)
 
 <p>
-  <img src="https://img.shields.io/badge/SQL-70%2B%20databases%20via%20SqlKit-336791"/>
+  <img src="https://img.shields.io/badge/SQL-68%20connection%20profiles%20via%20SqlKit-336791"/>
   <img src="https://img.shields.io/badge/NoSQL-Elasticsearch%20%7C%20OpenSearch%20%7C%20MongoDB%20%7C%20DynamoDB-47A248"/>
   <img src="https://img.shields.io/badge/MCP-000000&logo=modelcontextprotocol&logoColor=white"/>
   <img src="https://img.shields.io/badge/Claude%20Code%20%7C%20Cursor%20%7C%20OpenCode%20%7C%20Codex%20%7C%20Cline-7C3AED"/>
@@ -27,7 +27,7 @@
   <img src="docs/images/data-studio-terminal.gif" alt="Pregunta a tu base de datos en lenguaje natural — demo en vivo" width="720"/>
 </p>
 
-[📖 Página del producto](https://www.geekfun.club/products/data-studio-agent/) · [npm](https://www.npmjs.com/package/@geek-fun/data-studio-mcp) · [dockit](https://github.com/geek-fun/dockit) · [sqlkit](https://github.com/geek-fun/sqlkit) · [Lanzamientos](https://github.com/geek-fun/data-studio-agent/releases)
+[📖 Página del producto](https://www.geekfun.club/products/data-studio-agent/) · [npm](https://www.npmjs.com/package/@geek-fun/data-studio-mcp) · [DocKit](https://github.com/geek-fun/dockit) · [SqlKit](https://github.com/geek-fun/sqlkit) · [Lanzamientos](https://github.com/geek-fun/data-studio-agent/releases)
 
 [English](README.md) · [简体中文](README_zh.md) · [Português (BR)](README_pt-BR.md) · [日本語](README_ja.md) · [한국어](README_ko.md) · Español
 
@@ -35,9 +35,9 @@
 
 ---
 
-Este repositorio contiene el **Data Studio MCP Server**, un servidor de [Model Context Protocol](https://modelcontextprotocol.io/) que da a los agentes de programación con IA acceso directo a tus bases de datos a través de las aplicaciones de escritorio [dockit](https://github.com/geek-fun/dockit) y [sqlkit](https://github.com/geek-fun/sqlkit).
+Este repositorio contiene el **Data Studio MCP Server**, un servidor de [Model Context Protocol](https://modelcontextprotocol.io/) que da a los agentes de programación con IA acceso directo a tus bases de datos a través de las aplicaciones de escritorio [DocKit](https://github.com/geek-fun/dockit) y [SqlKit](https://github.com/geek-fun/sqlkit).
 
-- **SQL** (vía sqlkit): **más de 70 bases de datos** (PostgreSQL, MySQL, SQL Server, Oracle, SQLite, DuckDB, ClickHouse, Snowflake, BigQuery y más)
+- **SQL** (vía sqlkit): **68 perfiles de conexión** (PostgreSQL, MySQL, SQL Server, Oracle, SQLite, DuckDB, ClickHouse, Snowflake, BigQuery y más)
 - **NoSQL** (vía dockit): Elasticsearch, OpenSearch, MongoDB, DynamoDB
 
 ## Características
@@ -52,7 +52,9 @@ Este repositorio contiene el **Data Studio MCP Server**, un servidor de [Model C
 
 ### 1. Requisitos previos
 
-Instala e inicia [dockit](https://github.com/geek-fun/dockit) y/o [sqlkit](https://github.com/geek-fun/sqlkit), agrega una conexión de base de datos y verifica que **Configuración → MCP Bridge → Inicio automático** esté habilitado (lo está de forma predeterminada). Instala ambas aplicaciones para tener el conjunto completo de herramientas SQL + NoSQL.
+El paquete MCP es de código abierto. El puente local de SqlKit o DocKit requiere [GEEKFUN Data Studio Ultimate o la prueba de 7 días](https://www.geekfun.club/es/pricing). Empieza con una conexión de desarrollo de solo lectura.
+
+Instala e inicia [DocKit](https://github.com/geek-fun/dockit) y/o [SqlKit](https://github.com/geek-fun/sqlkit), agrega una conexión de base de datos y verifica que **Configuración → MCP Bridge → Inicio automático** esté habilitado (lo está de forma predeterminada). Instala ambas aplicaciones para tener el conjunto completo de herramientas SQL + NoSQL.
 
 ### 2. Instala el servidor MCP
 
@@ -169,10 +171,10 @@ El agente lee esquemas, ejecuta consultas y explora tus datos, y luego te muestr
 
 ## Seguridad de nivel empresarial
 
-El LLM obtiene un amplio acceso a tus datos, pero nunca ve tus credenciales. El modelo de políticas regula cada capacidad según su nivel de riesgo.
+La aplicación verifica cada solicitud según los permisos de la conexión.
 
-- **Las credenciales nunca salen de las aplicaciones.** El LLM solo ve un `connection_id` opaco. Las credenciales reales se resuelven dentro de dockit/sqlkit y nunca cruzan el límite del MCP. Tus contraseñas y claves permanecen en tu equipo, en tu aplicación.
-- **Acceso a recursos por ID.** Los agentes acceden a las bases de datos estrictamente por ID de conexión. Las credenciales nunca aparecen en prompts ni en argumentos de herramientas, por lo que no hay ruta para que el modelo obtenga o exfiltre secretos de conexión.
+- Selecciona la conexión con `connection_id`. La aplicación obtiene las credenciales localmente.
+- El proveedor de IA puede recibir esquemas y resultados. Evita incluir secretos en instrucciones y consultas.
 - **Modelo de permisos de tres niveles.** Los modos Solo lectura / Lectura-escritura de datos / Acceso total regulan cada capacidad según el nivel de riesgo, con anulaciones por conexión. Puedes marcar cualquier conexión como de solo lectura o permitir acciones específicas mediante una lista de permitidos.
 - **Confirmación explícita del usuario.** Las operaciones destructivas (DELETE, DROP, TRUNCATE) se muestran como `Ask` en la política. El cliente pide al usuario una confirmación explícita antes de ejecutar cualquier operación destructiva.
 - **Clasificación de sentencias por acción.** El SQL se analiza y clasifica por tipo de sentencia (lectura / escritura / eliminación / DDL) antes de ejecutarse. Las herramientas de solo escritura rechazan sentencias DELETE; las herramientas de eliminación rechazan DDL.
@@ -333,7 +335,7 @@ El servidor MCP es una capa delgada de enrutamiento. Todos los controladores de 
 
 ## Para desarrolladores
 
-Este repositorio también contiene el **framework de Rust data-studio-agent**, el bucle compartido del agente de IA (adaptadores de proveedores, streaming, llamadas a herramientas, compactación de contexto) que impulsa los asistentes integrados en [dockit](https://github.com/geek-fun/dockit) y [sqlkit](https://github.com/geek-fun/sqlkit).
+Este repositorio también contiene el **framework de Rust data-studio-agent**, el bucle compartido del agente de IA (adaptadores de proveedores, streaming, llamadas a herramientas, compactación de contexto) que impulsa los asistentes integrados en [DocKit](https://github.com/geek-fun/dockit) y [SqlKit](https://github.com/geek-fun/sqlkit).
 
 Consulta [crates/data-studio-agent/README.md](crates/data-studio-agent/README.md) para ver las guías de instalación, arquitectura e integración.
 

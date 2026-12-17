@@ -4,14 +4,16 @@
 
 A ZCode plugin that bundles the [Data Studio MCP server](https://www.npmjs.com/package/@geek-fun/data-studio-mcp) (`data_studio__*` tools, 117 total) with agent usage guidance.
 
-- **SQL** (via [sqlkit](https://github.com/geek-fun/sqlkit)): 70+ databases (PostgreSQL, MySQL, SQL Server, Oracle, SQLite, DuckDB, ClickHouse, Snowflake, BigQuery, and more).
-- **NoSQL** (via [dockit](https://github.com/geek-fun/dockit)): Elasticsearch, OpenSearch, MongoDB, DynamoDB.
+- **SQL** (via [SqlKit](https://github.com/geek-fun/sqlkit)): 68 connection profiles (PostgreSQL, MySQL, SQL Server, Oracle, SQLite, DuckDB, ClickHouse, Snowflake, BigQuery, and more).
+- **NoSQL** (via [DocKit](https://github.com/geek-fun/dockit)): Elasticsearch, OpenSearch, MongoDB, DynamoDB.
 
 简体中文说明见 [README_CN.md](README_CN.md)。
 
 ## Prerequisites
 
-1. Install and launch [dockit](https://github.com/geek-fun/dockit) and/or [sqlkit](https://github.com/geek-fun/sqlkit); add a database connection.
+The MCP package is open source. To enable the local bridge in SqlKit or DocKit, sign in with [GEEKFUN Data Studio Ultimate or the 7-day trial](https://www.geekfun.club/pricing). Start with one read-only development connection.
+
+1. Install and launch [DocKit](https://github.com/geek-fun/dockit) and/or [SqlKit](https://github.com/geek-fun/sqlkit); add a database connection.
 2. Keep **Settings → MCP Bridge → Auto-start** enabled in the desktop apps (on by default).
 3. Node.js ≥ 18 on PATH (the MCP server is started via `npx -y @geek-fun/data-studio-mcp@0.1.12`).
 
