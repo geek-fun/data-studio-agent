@@ -12,9 +12,9 @@ use crate::{
         AnthropicChatFormatter, ChatFormatter, LlmMessage, OpenAIChatFormatter,
         OpenAIResponsesFormatter,
     },
-    common::http_client::try_create_provider_http_client,
+    common::http_client::{sanitize_secret_text, try_create_provider_http_client},
     model_registry::{apply_overrides, resolve_spec, usable_window, ModelSpec, TokenizerFamily},
-    provider_adapter::{build_headers, get_base_url, resolve_api_style},
+    provider_adapter::{build_headers, collect_sensitive_values, get_base_url, resolve_api_style},
     token_counter::{count_chat_messages, count_tools_tokens, estimate_stored_message},
     traits::{EventEmitter, SessionStore, StoredMessage},
 };
@@ -371,12 +371,29 @@ pub async fn summarize_with_llm(
     let base_url = get_base_url(settings);
     let headers = build_headers(settings)?;
     let http_client = try_create_provider_http_client(settings)?;
-    let resp = post_compact(&http_client, &base_url, formatter.chat_path(), headers, body).await?;
-    let payload: Value = resp.json().await.map_err(|e| e.to_string())?;
+    let secrets = collect_sensitive_values(settings);
+    let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+    let resp = post_compact(&http_client, &base_url, formatter.chat_path(), headers, body)
+        .await
+        .map_err(|e| sanitize_secret_text(&e, &secret_refs))?;
+    let payload: Value =
+        resp.json().await.map_err(|e| sanitize_secret_text(&e.to_string(), &secret_refs))?;
+    if !payload["error"].is_null()
+        || matches!(
+            payload["choices"][0]["finish_reason"].as_str(),
+            Some("length" | "content_filter")
+        )
+        || matches!(
+            payload["stop_reason"].as_str(),
+            Some("max_tokens" | "refusal" | "model_context_window_exceeded")
+        )
+    {
+        return Err("LLM did not complete the summary".into());
+    }
     let summary = formatter.extract_non_streaming_text(&payload);
     let summary = summary.trim().to_owned();
     if summary.is_empty() {
-        return Err("LLM returned empty summary".to_string());
+        return Err("LLM returned an empty or incomplete summary".to_string());
     }
     Ok(summary)
 }

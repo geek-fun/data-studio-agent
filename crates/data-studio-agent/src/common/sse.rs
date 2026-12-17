@@ -1,24 +1,50 @@
+/// Find the earliest SSE block delimiter (`\n\n` or `\r\n\r\n`) and its byte length.
+fn find_block_delimiter(buf: &[u8]) -> Option<(usize, usize)> {
+    let lf = buf.windows(2).position(|w| w == b"\n\n").map(|p| (p, 2));
+    let crlf = buf.windows(4).position(|w| w == b"\r\n\r\n").map(|p| (p, 4));
+    match (lf, crlf) {
+        (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
 /// Drain complete SSE event blocks from a byte buffer.
 ///
 /// Network chunks from `bytes_stream()` may split a multi-byte UTF-8 sequence
 /// mid-character, so decoding per chunk corrupts the stream (each orphaned byte
-/// becomes U+FFFD). A block terminated by `\n\n` can never end inside a
-/// multi-byte char (`0x0A` is ASCII and never appears in a UTF-8 continuation
-/// byte), so decoding only complete blocks is always lossless.
+/// becomes U+FFFD). Blocks terminated by `\n\n` or `\r\n\r\n` can never end
+/// inside a multi-byte char (`0x0A`/`0x0D` are ASCII and never appear in UTF-8
+/// continuation bytes), so decoding only complete blocks is always lossless.
 ///
 /// Returns `false` when a block consumer requests to stop, `true` when the
 /// buffer holds no more complete blocks.
 pub fn drain_event_blocks(buf: &mut Vec<u8>, mut on_block: impl FnMut(&str) -> bool) -> bool {
     loop {
-        let Some(pos) = buf.windows(2).position(|w| w == b"\n\n") else {
+        let Some((pos, delim_len)) = find_block_delimiter(buf) else {
             return true;
         };
         let block: String = String::from_utf8_lossy(&buf[..pos]).into_owned();
-        buf.drain(..pos + 2);
+        buf.drain(..pos + delim_len);
         if !on_block(&block) {
             return false;
         }
     }
+}
+
+/// Flush any non-empty trailing SSE block left in the buffer at stream EOF
+/// (when a server closes the stream without a final blank line).
+pub fn flush_trailing_block(buf: &mut Vec<u8>, mut on_block: impl FnMut(&str) -> bool) -> bool {
+    if buf.is_empty() {
+        return true;
+    }
+    let block: String = String::from_utf8_lossy(buf).into_owned();
+    buf.clear();
+    if block.trim().is_empty() {
+        return true;
+    }
+    on_block(&block)
 }
 
 #[cfg(test)]
@@ -65,6 +91,23 @@ mod tests {
         });
         assert!(!ok);
         assert_eq!(seen, vec!["block one".to_string(), "data: [DONE]".to_string()]);
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn test_crlf_delimiters_and_eof_trailing_block() {
+        let mut buf = b"data: {\"a\":1}\r\n\r\ndata: {\"b\":2}\r\n\r\ndata: {\"c\":3}".to_vec();
+        let mut seen = Vec::new();
+        assert!(drain_event_blocks(&mut buf, |b| {
+            seen.push(b.to_string());
+            true
+        }));
+        assert_eq!(seen, vec![r#"data: {"a":1}"#, r#"data: {"b":2}"#]);
+        assert!(flush_trailing_block(&mut buf, |b| {
+            seen.push(b.to_string());
+            true
+        }));
+        assert_eq!(seen, vec![r#"data: {"a":1}"#, r#"data: {"b":2}"#, r#"data: {"c":3}"#]);
         assert!(buf.is_empty());
     }
 }

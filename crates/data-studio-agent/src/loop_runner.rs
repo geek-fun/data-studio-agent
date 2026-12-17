@@ -7,7 +7,7 @@
 // ---------------------------------------------------------------------------
 
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     time::Duration,
 };
 
@@ -26,7 +26,7 @@ use crate::{
         OpenAIChatFormatter, OpenAIResponsesFormatter, ThinkingBlock,
     },
     common::http_client::{sanitize_secret_text, try_create_provider_http_client},
-    common::sse::drain_event_blocks,
+    common::sse::{drain_event_blocks, flush_trailing_block},
     compact::{
         count_projected_tokens, evaluate, filter_to_post_boundary, resolve_model_spec_for_session,
         run_compact_manual,
@@ -421,106 +421,144 @@ async fn stream_chat<E: EventEmitter>(
         let mut acc = StreamAccumulator::default();
         let mut buf: Vec<u8> = Vec::new();
         let mut stream = resp.bytes_stream();
-        while let Some(chunk) = stream.next().await {
+        let responses = formatter.chat_path() == "/responses";
+        let mut stream_error = None;
+        // Responses output indices also count reasoning and text items.
+        let mut calls = BTreeMap::<usize, AccTool>::new();
+        let mut apply_block = |event_block: &str| {
+            for line in event_block.lines() {
+                let line = line.trim();
+                if !line.starts_with("data:") {
+                    continue;
+                }
+                let data = line[5..].trim();
+                if data == "[DONE]" {
+                    return false;
+                }
+                let delta = match formatter.parse_chunk(data) {
+                    Ok(d) => d,
+                    Err(e)
+                        if responses
+                            || e.starts_with("Anthropic API error:")
+                            || e.starts_with("OpenAI API error:") =>
+                    {
+                        stream_error = Some(sanitize_secret_text(&e, &secret_refs));
+                        return false;
+                    },
+                    Err(_) => continue,
+                };
+                if delta.thinking_block_started {
+                    acc.thinking_blocks.push(ThinkingBlock {
+                        block_type: "thinking".into(),
+                        thinking: Some(String::new()),
+                        signature: Some(String::new()),
+                        data: None,
+                    });
+                }
+                if let Some(redacted) = delta.redacted_thinking_data {
+                    acc.thinking_blocks.push(ThinkingBlock {
+                        block_type: "redacted_thinking".into(),
+                        thinking: None,
+                        signature: None,
+                        data: Some(redacted),
+                    });
+                }
+                if !delta.content_delta.is_empty() {
+                    acc.content.push_str(&delta.content_delta);
+                    emitter.emit(
+                        "agent-loop-delta",
+                        json!({
+                            "session_id": session_id,
+                            "content": delta.content_delta,
+                        }),
+                    );
+                }
+                if !delta.thinking_delta.is_empty() {
+                    acc.thinking.push_str(&delta.thinking_delta);
+                    if let Some(last) = acc.thinking_blocks.last_mut() {
+                        if last.block_type == "thinking" {
+                            last.thinking
+                                .get_or_insert_with(String::new)
+                                .push_str(&delta.thinking_delta);
+                        }
+                    }
+                    emitter.emit(
+                        "agent-loop-thinking-delta",
+                        json!({
+                            "session_id": session_id,
+                            "content": delta.thinking_delta,
+                        }),
+                    );
+                }
+                if !delta.thinking_signature_delta.is_empty() {
+                    if let Some(last) = acc.thinking_blocks.last_mut() {
+                        if last.block_type == "thinking" {
+                            last.signature
+                                .get_or_insert_with(String::new)
+                                .push_str(&delta.thinking_signature_delta);
+                        }
+                    }
+                }
+                for tcd in &delta.tool_call_deltas {
+                    let entry = calls.entry(tcd.index).or_default();
+                    if !tcd.id.is_empty() {
+                        entry.id = tcd.id.clone();
+                    }
+                    if !tcd.name.is_empty() {
+                        entry.name = tcd.name.clone();
+                    }
+                    if !tcd.arguments_delta.is_empty() {
+                        entry.arguments.push_str(&tcd.arguments_delta);
+                    }
+                }
+                if let Some(ref reason) = delta.finish_reason {
+                    if acc.finish_reason.is_empty() {
+                        acc.finish_reason.clone_from(reason);
+                    }
+                    if responses {
+                        return false;
+                    }
+                }
+            }
+            true
+        };
+        loop {
+            let Some(chunk) = stream.next().await else {
+                flush_trailing_block(&mut buf, &mut apply_block);
+                break;
+            };
             let bytes = chunk.map_err(|e| {
                 sanitize_secret_text(&format!("Stream chunk error: {}", e), &secret_refs)
             })?;
             buf.extend_from_slice(&bytes);
-
-            // Decode only complete \n\n-terminated blocks. A network chunk can
-            // split a multi-byte UTF-8 char; decoding per chunk would corrupt it.
-            let done = !drain_event_blocks(&mut buf, &mut |event_block: &str| {
-                for line in event_block.lines() {
-                    let line = line.trim();
-                    if !line.starts_with("data:") {
-                        continue;
-                    }
-                    let data = line[5..].trim();
-                    if data == "[DONE]" {
-                        return false;
-                    }
-                    let delta = match formatter.parse_chunk(data) {
-                        Ok(d) => d,
-                        Err(_) => continue,
-                    };
-                    if delta.thinking_block_started {
-                        acc.thinking_blocks.push(ThinkingBlock {
-                            block_type: "thinking".into(),
-                            thinking: Some(String::new()),
-                            signature: Some(String::new()),
-                            data: None,
-                        });
-                    }
-                    if let Some(redacted) = delta.redacted_thinking_data {
-                        acc.thinking_blocks.push(ThinkingBlock {
-                            block_type: "redacted_thinking".into(),
-                            thinking: None,
-                            signature: None,
-                            data: Some(redacted),
-                        });
-                    }
-                    if !delta.content_delta.is_empty() {
-                        acc.content.push_str(&delta.content_delta);
-                        emitter.emit(
-                            "agent-loop-delta",
-                            json!({
-                                "session_id": session_id,
-                                "content": delta.content_delta,
-                            }),
-                        );
-                    }
-                    if !delta.thinking_delta.is_empty() {
-                        acc.thinking.push_str(&delta.thinking_delta);
-                        if let Some(last) = acc.thinking_blocks.last_mut() {
-                            if last.block_type == "thinking" {
-                                last.thinking
-                                    .get_or_insert_with(String::new)
-                                    .push_str(&delta.thinking_delta);
-                            }
-                        }
-                        emitter.emit(
-                            "agent-loop-thinking-delta",
-                            json!({
-                                "session_id": session_id,
-                                "content": delta.thinking_delta,
-                            }),
-                        );
-                    }
-                    if !delta.thinking_signature_delta.is_empty() {
-                        if let Some(last) = acc.thinking_blocks.last_mut() {
-                            if last.block_type == "thinking" {
-                                last.signature
-                                    .get_or_insert_with(String::new)
-                                    .push_str(&delta.thinking_signature_delta);
-                            }
-                        }
-                    }
-                    for tcd in &delta.tool_call_deltas {
-                        let idx = tcd.index;
-                        while acc.tool_calls.len() <= idx {
-                            acc.tool_calls.push(AccTool::default());
-                        }
-                        let entry = &mut acc.tool_calls[idx];
-                        if !tcd.id.is_empty() {
-                            entry.id = tcd.id.clone();
-                        }
-                        if !tcd.name.is_empty() {
-                            entry.name = tcd.name.clone();
-                        }
-                        if !tcd.arguments_delta.is_empty() {
-                            entry.arguments.push_str(&tcd.arguments_delta);
-                        }
-                    }
-                    if let Some(ref reason) = delta.finish_reason {
-                        acc.finish_reason = reason.clone();
-                    }
-                }
-                true
-            });
-            if done {
-                return Ok(acc);
+            if !drain_event_blocks(&mut buf, &mut apply_block) {
+                break;
             }
         }
+        if let Some(error) = stream_error {
+            return Err(error);
+        }
+        if responses && acc.finish_reason.is_empty() {
+            return Err("Responses stream ended before completion".into());
+        }
+        if matches!(
+            acc.finish_reason.as_str(),
+            "length" | "max_tokens" | "max_output_tokens" | "content_filter"
+        ) {
+            // Retain partial assistant text, but never dispatch a truncated tool call.
+            return Ok(acc);
+        }
+        if responses
+            && calls.values().any(|call| {
+                call.id.is_empty()
+                    || call.name.is_empty()
+                    || !serde_json::from_str::<Value>(&call.arguments)
+                        .is_ok_and(|args| args.is_object())
+            })
+        {
+            return Err("Incomplete Responses function call".into());
+        }
+        acc.tool_calls = calls.into_values().collect();
         return Ok(acc);
     }
 
