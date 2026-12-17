@@ -487,10 +487,22 @@ pub async fn summarize_with_llm(
             .await?;
     let payload: Value =
         resp.json().await.map_err(|e| sanitize_secret_text(&e.to_string(), &secret_refs))?;
+    if !payload["error"].is_null()
+        || matches!(
+            payload["choices"][0]["finish_reason"].as_str(),
+            Some("length" | "content_filter")
+        )
+        || matches!(
+            payload["stop_reason"].as_str(),
+            Some("max_tokens" | "refusal" | "model_context_window_exceeded")
+        )
+    {
+        return Err("LLM did not complete the summary".into());
+    }
     let summary = formatter.extract_non_streaming_text(&payload);
     let summary = summary.trim().to_owned();
     if summary.is_empty() {
-        return Err("LLM returned empty summary".to_string());
+        return Err("LLM returned an empty or incomplete summary".to_string());
     }
     Ok(summary)
 }

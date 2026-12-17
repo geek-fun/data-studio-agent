@@ -550,7 +550,7 @@ async fn stream_chat<E: EventEmitter>(
                 }
                 let delta = match formatter.parse_chunk(data) {
                     Ok(d) => d,
-                    Err(e) if is_api_stream_error(&e) => {
+                    Err(e) if responses || is_api_stream_error(&e) => {
                         *stream_api_error = Some(sanitize_secret_text(&e, &secret_refs));
                         return false;
                     },

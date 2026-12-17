@@ -32,7 +32,6 @@ use crate::{
     },
     common::sse::drain_event_blocks,
     provider_adapter,
-    reasoning::ReasoningEffort,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -682,8 +681,6 @@ pub async fn probe_llm_model(settings: &Value, model: &str, timeout_ms: u64) -> 
                 .unwrap_or_default()
                 .to_string(),
             max_output_tokens: Some(16),
-            reasoning_effort: ReasoningEffort::Auto,
-            supports_reasoning_override: None,
             ..ChatRequestOptions::default()
         };
         let body = formatter.build_request_with_options(

@@ -16,6 +16,23 @@ impl OpenAIResponsesFormatter {
     pub fn new() -> Self {
         Self
     }
+
+    // Some compatible gateways omit status. Explicit failure or partial output must
+    // take precedence over any text or function arguments already received.
+    fn is_complete(payload: &Value) -> bool {
+        let completed = |item: &Value| item.get("status").is_none_or(|s| s == "completed");
+        completed(payload)
+            && payload["error"].is_null()
+            && payload["incomplete_details"].is_null()
+            && payload["output"].as_array().is_none_or(|items| {
+                items
+                    .iter()
+                    .filter(|item| {
+                        matches!(item["type"].as_str(), Some("message" | "function_call"))
+                    })
+                    .all(completed)
+            })
+    }
 }
 
 impl ChatFormatter for OpenAIResponsesFormatter {
@@ -245,6 +262,9 @@ impl ChatFormatter for OpenAIResponsesFormatter {
                     .map(str::to_owned);
                 Ok(StreamDelta { encrypted_reasoning_data: encrypted, ..StreamDelta::default() })
             },
+            "response.completed" if !Self::is_complete(&v["response"]) => {
+                Err("OpenAI Responses error: response did not complete".into())
+            },
             "response.completed" | "response.incomplete" => {
                 let usage = v.get("response").and_then(|r| r.get("usage")).map(|u| {
                     let input_tokens = u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
@@ -282,6 +302,9 @@ impl ChatFormatter for OpenAIResponsesFormatter {
     }
 
     fn extract_non_streaming_text(&self, payload: &Value) -> String {
+        if !Self::is_complete(payload) {
+            return String::new();
+        }
         if let Some(direct) = payload.get("output_text").and_then(Value::as_str) {
             if !direct.trim().is_empty() {
                 return direct.to_string();
@@ -307,6 +330,26 @@ impl ChatFormatter for OpenAIResponsesFormatter {
 mod tests {
     use super::*;
     use crate::{chat_formatter::LlmToolCall, reasoning::ReasoningEffort};
+
+    #[test]
+    fn only_complete_output_can_replace_history() {
+        let formatter = OpenAIResponsesFormatter;
+        for status in ["incomplete", "failed", "cancelled", "queued", "in_progress"] {
+            let payload = json!({"status":status, "output_text":"Partial"});
+            assert!(formatter.extract_non_streaming_text(&payload).is_empty());
+            let event = json!({"type":"response.completed", "response":payload});
+            assert!(formatter.parse_chunk(&event.to_string()).is_err());
+        }
+        for payload in [
+            json!({"incomplete_details":{"reason":"max_output_tokens"},"output_text":"Partial"}),
+            json!({"output":[{"type":"message","status":"incomplete"}],"output_text":"Partial"}),
+            json!({"error":{"message":"Failed"},"output_text":"Partial"}),
+        ] {
+            assert!(formatter.extract_non_streaming_text(&payload).is_empty());
+        }
+        let complete = json!({"status":"completed", "output_text":"Summary"});
+        assert_eq!(formatter.extract_non_streaming_text(&complete), "Summary");
+    }
 
     #[test]
     fn builds_responses_request_with_reasoning_and_tools() {
