@@ -1,6 +1,6 @@
 {
   "name": "data-studio",
-  "version": "0.1.12",
+  "version": "0.1.15",
   "description": "The data_studio__* MCP tools connect AI agents to 68 SqlKit connection profiles and to Elasticsearch, OpenSearch, MongoDB and DynamoDB through DocKit. Credentials never leave your desktop apps.",
   "author": {
     "name": "GeekFun",
